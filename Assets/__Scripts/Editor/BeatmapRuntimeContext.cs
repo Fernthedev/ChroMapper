@@ -1,6 +1,6 @@
 using System;
 using System.Linq;
-using Beatmap.Animations;
+using Beatmap.Animations.Tracks;
 using UnityEngine;
 
 public class BeatmapRuntimeContext : MonoBehaviour
@@ -119,7 +119,7 @@ public class BeatmapRuntimeContext : MonoBehaviour
         ColorScheme.Copy(colorScheme);
         // Map overrides mutate this active color-scheme copy. Point-definition bases must reference it to
         // observe those overrides.
-        PointDataParsers.ColorScheme = ColorScheme;
+        BaseProviderFeeder.ColorScheme = ColorScheme;
         NotifyColorScheme();
     }
 

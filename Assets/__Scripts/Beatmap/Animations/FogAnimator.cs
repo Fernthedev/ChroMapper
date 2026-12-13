@@ -1,13 +1,14 @@
 using System.Collections.Generic;
 using UnityEngine;
 
+using Beatmap.Animations.Tracks;
 using Beatmap.Base.Customs;
 using SimpleJSON;
 
 namespace Beatmap.Animations
 {
     // Fog animation writes the preview renderer's environment parameters rather than object transforms.
-    public class FogAnimator : MonoBehaviour
+    public class FogAnimator : MonoBehaviour, ITracksDriven
     {
         private const string ComponentKey = "BloomFogEnvironment";
         private const string AttenuationKey = "attenuation";
@@ -22,16 +23,32 @@ namespace Beatmap.Animations
         public AudioTimeSyncController Atsc;
         public BeatmapRuntimeContext Context;
 
-        private readonly Dictionary<string, AnimateProperty<float>> animatedProperties = new();
+        private readonly Dictionary<string, ComponentAnimationTimeline> animatedProperties = new();
         private readonly Dictionary<string, float> baselines = new();
         // Keep a reusable snapshot so removing events can delete dictionary entries during iteration.
-        private readonly List<KeyValuePair<string, AnimateProperty<float>>> properties = new(4);
+        private readonly List<KeyValuePair<string, ComponentAnimationTimeline>> properties = new(4);
         private bool baselineCaptured;
         // Fog events take effect only when this track owns the fog component or is selected by AssignFogTrack.
         private bool hasComponentEvents;
         private bool hasFogComponentTarget;
         private LegacyFogBinding legacyBinding;
         private bool controlsLegacyBinding;
+
+        private void Awake()
+        {
+            if (TracksSystem.Active != null) TracksSystem.Active.Register(this);
+        }
+
+        private void OnDestroy()
+        {
+            if (TracksSystem.Active != null) TracksSystem.Active.Unregister(this);
+            foreach (var property in animatedProperties.Values) property.Dispose();
+        }
+
+        bool ITracksDriven.IsDriven => isActiveAndEnabled;
+
+        // Driven by TracksSystem each frame.
+        void ITracksDriven.TracksTick(float songBpmTime) => PushAt(songBpmTime);
 
         public void AddEvent(BaseCustomEvent ev, bool refresh = true)
         {
@@ -41,14 +58,6 @@ namespace Beatmap.Animations
 
             foreach (var jprop in component)
             {
-                // Null stops further writes and leaves the current fog value in place.
-                if (jprop.Value == null || jprop.Value.IsNull)
-                {
-                    animatedProperties.Remove(jprop.Key);
-
-                    continue;
-                }
-
                 switch (jprop.Key)
                 {
                     case AttenuationKey:
@@ -60,7 +69,8 @@ namespace Beatmap.Animations
                         continue;
                 }
 
-                AddProperty(jprop.Key, jprop.Value, ev);
+                // Null points stop the animation and leave the current fog value in place.
+                AddProperty(jprop.Key, jprop.Value, ev, false);
             }
 
             if (refresh) RefreshProperties();
@@ -81,14 +91,9 @@ namespace Beatmap.Animations
                 };
                 if (key == null) continue;
 
-                if (jprop.Value == null || jprop.Value.IsNull)
-                {
-                    animatedProperties.Remove(key);
-
-                    continue;
-                }
-
-                AddProperty(key, jprop.Value, ev);
+                // AnimateTrack repeats. Null clears the track property; this assumes Chroma's V2 fog then stops
+                // writing (keeping the current value) rather than restoring the authored value. Not checked against Chroma.
+                AddProperty(key, jprop.Value, ev, true);
             }
 
             if (refresh) RefreshProperties();
@@ -111,44 +116,38 @@ namespace Beatmap.Animations
             RefreshEnabled();
         }
 
-        private void AddProperty(string key, JSONNode points, BaseCustomEvent ev)
+        private void AddProperty(string key, JSONNode points, BaseCustomEvent ev, bool repeats)
         {
-            var p = new IPointDefinition.UntypedParams
-            {
-                Key = key,
-                Points = points,
-                Easing = ev.DataEasing,
-                Time = ev.JsonTime,
-                Duration = ev.DataDuration ?? 0,
-                TimeBegin = ev.JsonTime,
-                TimeEnd = ev.JsonTime + (ev.DataDuration ?? 0),
-                Repeat = ev.DataRepeat ?? 0
-            };
-
-            // Skip missing point definitions before creating a property. Empty properties cannot be sorted.
-            if (AnimateProperty<float>.SkipsMissingPointDefinition(p, ev))
-                return;
-
-            GetProperty(key).AddPointDef(PointDataParsers.ParseFloat, p, ev);
+            // Points that fail to load are logged and skipped. Do not keep an empty property for them.
+            var property = GetProperty(key);
+            if (!property.Add(ev, key, points, repeats) && property.IsEmpty)
+                RemoveProperty(key);
         }
 
-        // Drop empty properties before RefreshProperties tries to sort them.
+        private void RemoveProperty(string key)
+        {
+            if (!animatedProperties.TryGetValue(key, out var property)) return;
+            property.Dispose();
+            animatedProperties.Remove(key);
+        }
+
+        // Drop properties left without events, restoring the authored fog value.
         public void RemoveEvent(BaseCustomEvent ev)
         {
             var ownsFog = hasFogComponentTarget
-                || (legacyBinding != null && legacyBinding.IsAssignedTo(this, Atsc.CurrentJsonTime));
+                || (legacyBinding != null && legacyBinding.IsAssignedTo(this, Atsc.CurrentSongBpmTime));
             foreach (var pair in properties)
             {
                 var prop = pair.Value;
-                prop.RemoveEvent(ev);
-                if (prop.IsEmpty())
+                prop.Remove(ev);
+                if (prop.IsEmpty)
                 {
                     if (ownsFog && baselines.TryGetValue(pair.Key, out var baseline))
                     {
                         WriteParam(pair.Key, baseline);
                     }
 
-                    animatedProperties.Remove(pair.Key);
+                    RemoveProperty(pair.Key);
                 }
             }
 
@@ -161,10 +160,7 @@ namespace Beatmap.Animations
         {
             properties.Clear();
             foreach (var pair in animatedProperties)
-            {
-                pair.Value.Sort();
                 properties.Add(pair);
-            }
 
             RefreshEnabled();
         }
@@ -173,13 +169,11 @@ namespace Beatmap.Animations
             enabled = (properties.Count > 0 && hasComponentEvents && hasFogComponentTarget)
                 || controlsLegacyBinding;
 
-        private void Update() => PushAt(Atsc != null ? Atsc.CurrentJsonTime : 0);
-
         // Apply stopped-time seeks before the frame renders.
         public void PushOnStoppedTimeChanged()
         {
             if (!isActiveAndEnabled || Atsc == null || Atsc.IsPlaying) return;
-            PushAt(Atsc.CurrentJsonTime);
+            PushAt(Atsc.CurrentSongBpmTime);
         }
 
         private void PushAt(float time)
@@ -222,8 +216,8 @@ namespace Beatmap.Animations
 
             for (var i = 0; i < properties.Count; ++i)
             {
-                // Evaluate before StartTime too, so backward seeks restore the captured defaults.
-                properties[i].Value.UpdateProperty(time);
+                // Evaluate before the first event too, so backward seeks restore the captured defaults.
+                WriteParam(properties[i].Key, properties[i].Value.Evaluate(time));
             }
 
             // Publish descriptor changes to the renderer's shader globals.
@@ -233,6 +227,7 @@ namespace Beatmap.Animations
         // Named tracks survive map loads; their animations and captured defaults must not.
         public void ResetForMapLoad()
         {
+            foreach (var property in animatedProperties.Values) property.Dispose();
             animatedProperties.Clear();
             baselines.Clear();
             properties.Clear();
@@ -244,23 +239,18 @@ namespace Beatmap.Animations
             enabled = false;
         }
 
+        // Component events run on song-BPM beats, which BPM edits move.
         public void RefreshBpmTiming()
         {
-            foreach (var pair in properties)
-            {
-                pair.Value.RefreshBpmTiming();
-            }
-
+            foreach (var pair in properties) pair.Value.RefreshTiming();
             PushOnStoppedTimeChanged();
         }
 
-        private AnimateProperty<float> GetProperty(string key)
+        private ComponentAnimationTimeline GetProperty(string key)
         {
             if (!animatedProperties.TryGetValue(key, out var prop))
             {
-                prop = new AnimateProperty<float>(
-                    new List<PointDefinition<float>>(),
-                    value => WriteParam(key, value),
+                prop = new ComponentAnimationTimeline(
                     baselines.TryGetValue(key, out var baseline) ? baseline : 0f);
                 animatedProperties[key] = prop;
                 baselineCaptured = false;
@@ -306,7 +296,8 @@ namespace Beatmap.Animations
     // Keep assignments in beat order so playback and backward seeks choose the same fog track.
     public sealed class LegacyFogBinding
     {
-        private readonly List<(float Time, FogAnimator Animator)> assignments = new();
+        // Ordered by beat. Compared on the events' song-BPM beats, which follow BPM edits.
+        private readonly List<(BaseCustomEvent Event, FogAnimator Animator)> assignments = new();
         private readonly BeatmapRuntimeContext context;
         private bool baselineCaptured;
         private float attenuation;
@@ -316,10 +307,10 @@ namespace Beatmap.Animations
 
         public LegacyFogBinding(BeatmapRuntimeContext context) => this.context = context;
 
-        public void Add(float time, FogAnimator animator) => assignments.Add((time, animator));
+        public void Add(BaseCustomEvent ev, FogAnimator animator) => assignments.Add((ev, animator));
 
-        private int GetAssignmentIndex(float time) =>
-            assignments.AsSpan().UpperBoundBy(time, assignment => assignment.Time) - 1;
+        private int GetAssignmentIndex(float songBpmTime) =>
+            assignments.AsSpan().UpperBoundBy(songBpmTime, assignment => assignment.Event.SongBpmTime) - 1;
 
         internal bool IsAssignedTo(FogAnimator animator, float time)
         {

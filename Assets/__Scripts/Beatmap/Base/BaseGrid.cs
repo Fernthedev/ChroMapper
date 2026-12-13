@@ -1,5 +1,5 @@
+using Beatmap.Animations.Tracks;
 using Beatmap.Base.Customs;
-using Beatmap.Animations;
 using LiteNetLib.Utils;
 using SimpleJSON;
 using UnityEngine;
@@ -8,7 +8,7 @@ namespace Beatmap.Base
 {
     public abstract class BaseGrid : BaseObject, IObjectBounds, INoodleExtensionsGrid
     {
-        internal ObjectPathAnimationPreparation PreparedPathAnimation;
+        internal ObjectAnimationCache PreparedPathAnimation;
 
         public override void Serialize(NetDataWriter writer)
         {

@@ -175,11 +175,13 @@ namespace Tests.Editor
                     if (!door && beat >= 804f)
                     {
                         var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack("s_boss39");
-                        var property = (Beatmap.Animations.AnimateProperty<Vector3>)track.AnimatedProperties["position"];
+                        var property = track.TryRead(TracksRs.PropertyNames.Position, false, atsc.CurrentSongBpmTime, out var value)
+                            ? new Vector3(value.AsVector3().X, value.AsVector3().Y, value.AsVector3().Z)
+                            : Vector3.zero;
                         Debug.Log($"[ParadigmParity] playback detail: json={atsc.CurrentJsonTime:F5}, " +
                             $"trackEnabled={track.enabled}, children={track.CachedChildren.Count}, " +
                             $"animatorEnabled={target.Animator.enabled}, worldCount={target.Animator.WorldPosition.Count}, " +
-                            $"property={property.GetLerpedValue(atsc.CurrentJsonTime):F3}, " +
+                            $"property={property:F3}, " +
                             $"local={target.transform.localPosition:F3}, parent={target.transform.parent.position:F3}");
                     }
                 }

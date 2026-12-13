@@ -1,25 +1,25 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
-using Beatmap.Base;
+using Beatmap.Animations.Tracks;
 using Beatmap.Base.Customs;
-using Beatmap.Containers;
 using Beatmap.Enums;
-using SimpleJSON;
+using TracksRs;
+using TracksRs.Unity;
 
 namespace Beatmap.Animations
 {
+    // A named track. tracks-rs evaluates its AnimateTrack events; TracksSystem hands the values here each
+    // frame, and this pushes them into its children (objects, environment, child tracks, the camera).
     public class TrackAnimator : MonoBehaviour
     {
         public AudioTimeSyncController Atsc;
         public Track Track;
         public ObjectAnimator Animator;
+        public string Name;
 
-        public Dictionary<string, IAnimateProperty> AnimatedProperties = new Dictionary<string, IAnimateProperty>();
-        // Removing an event can remove dictionary entries, so keep a reusable snapshot of the properties.
-        private readonly List<KeyValuePair<string, IAnimateProperty>> properties = new();
+        internal AnimationEventCompiler.TrackState State { get; private set; }
+        internal TrackKey Key => State.Key;
 
         public int UpdateVersion { get; private set; }
 
@@ -27,40 +27,28 @@ namespace Beatmap.Animations
         public List<ObjectAnimator> Children = new List<ObjectAnimator>();
         public readonly List<ObjectAnimator> CachedChildren = new();
 
-        private readonly Dictionary<string, Action<ObjectAnimator>> childPushers = new();
-
         // Enhancements attach after parenting events load, so keep worldPositionStays for new children.
         public bool ParentWorldPositionStays;
 
+        private TrackValues values;
+        private TrackValues pushed;
+        private bool hasPushed;
+        private readonly List<(PropertyNames Name, bool Legacy)> emptied = new();
+
+        private static TracksRuntimeHost Host => TracksRuntimeHost.Current;
+
+        internal void Bind(AnimationEventCompiler.TrackState state)
+        {
+            State = state;
+            if (TracksSystem.Active != null) TracksSystem.Active.Register(this);
+        }
+
+        // The current values of this track, as of the last evaluation.
+        internal ref readonly TrackValues Values => ref values;
+
         public void AddEvent(BaseCustomEvent ev, bool refresh = true)
         {
-            foreach (var jprop in ev.Data)
-            {
-                // In heck, null stops writing this property, and objects already holding a value keep it.
-                if (jprop.Value == null || jprop.Value.IsNull)
-                {
-                    if (AnimatedProperties.Remove(jprop.Key))
-                    {
-                        childPushers.Remove(jprop.Key);
-                    }
-
-                    continue;
-                }
-
-                var p = new IPointDefinition.UntypedParams
-                {
-                    Key = jprop.Key,
-                    Points = jprop.Value,
-                    Easing = ev.DataEasing,
-                    Time = ev.JsonTime,
-                    Duration = ev.DataDuration ?? 0,
-                    TimeBegin = ev.JsonTime,
-                    TimeEnd = ev.JsonTime + (ev.DataDuration ?? 0),
-                    Repeat = ev.DataRepeat ?? 0
-                };
-                AddPointDef(p, jprop.Key, ev);
-            }
-
+            Host.Events.Add(ev, Name);
             if (refresh)
                 RefreshProperties();
         }
@@ -69,67 +57,68 @@ namespace Beatmap.Animations
 
         public void RemoveEvent(BaseCustomEvent ev)
         {
-            foreach (var pair in properties)
+            emptied.Clear();
+            Host.Events.Remove(ev, Name, emptied);
+            foreach (var (name, legacy) in emptied)
             {
-                var prop = pair.Key;
-                pair.Value.RemoveEvent(ev);
-                if (pair.Value.IsEmpty())
-                {
-                    foreach (var child in CachedChildren)
-                        child.RestoreRemovedTrackProperty(prop);
-
-                    AnimatedProperties.Remove(prop);
-                    childPushers.Remove(prop);
-                }
+                var key = AnimationPropertyMap.RestoreKey(name, legacy);
+                if (key == null) continue;
+                foreach (var child in CachedChildren)
+                    child.RestoreRemovedTrackProperty(key);
             }
+
             RefreshProperties(true);
+        }
+
+        // Path events changed: rebind the objects on this track to the new path state.
+        public void RefreshPathAnimations()
+        {
+            if (TracksSystem.Active != null) TracksSystem.Active.EvaluateTracks();
+            // Reattachment updates Children, so retain only the affected track's current children for this edit.
+            foreach (var child in Children.ToArray())
+                child.RefreshPathAnimation();
         }
 
         private void RefreshProperties(bool refreshTargets = false)
         {
             // Structural edits invalidate held target poses even when the remaining sampled values are unchanged.
             UpdateVersion++;
-            properties.Clear();
-            foreach (var prop in AnimatedProperties)
-            {
-                prop.Value.Sort();
-                properties.Add(prop);
-            }
-
-            DoUpdate();
+            if (TracksSystem.Active != null) TracksSystem.Active.EvaluateTracks();
+            ReceiveValues(false);
             if (refreshTargets)
                 foreach (var child in CachedChildren)
                     child.RefreshTrackAnimation();
         }
 
-        private bool preload = false;
-
-        public void Update() => DoUpdate();
-
-        private void DoUpdate()
+        // Called by TracksSystem after each evaluation, and on stopped seeks.
+        internal void ReceiveValues(bool stoppedSeek)
         {
-            var time = Atsc.CurrentJsonTime;
+            var system = TracksSystem.Active;
+            if (State == null || system == null || !system.HasValues(State.Index)) return;
+            values = system.GetValues(State.Index);
+
             if (CachedChildren.Count == 0)
             {
                 enabled = false;
                 if (Animator != null) Animator.enabled = false;
                 return;
             }
-            var changed = false;
-            for (var i = 0; i < properties.Count; ++i)
+
+            if (stoppedSeek && (!isActiveAndEnabled || Atsc.IsPlaying))
+                return;
+
+            var timeEnded = hasPushed && pushed.Time.HasValue && !values.Time.HasValue;
+            foreach (var child in CachedChildren)
             {
-                var prop = properties[i].Value;
-                if (time >= prop.StartTime)
-                {
-                    changed |= prop.UpdateProperty(time);
-                }
-                else
-                {
-                    changed |= prop.ResetEvaluatedValue();
-                }
+                Push(child);
+                // The lifetime override stops with its last event; objects go back to the song clock.
+                if (timeEnded) child.SetLifeTime(-1);
             }
-            if (changed)
+
+            if (!hasPushed || !SameValues(pushed, values))
                 UpdateVersion++;
+            pushed = values;
+            hasPushed = true;
         }
 
         public void AddChild(ObjectAnimator oa)
@@ -147,18 +136,7 @@ namespace Beatmap.Animations
             RefreshChildActivation();
         }
 
-        public void RefreshPathAnimations()
-        {
-            // Reattachment updates Children, so retain only the affected track's current children for this edit.
-            foreach (var child in Children.ToArray())
-                child.RefreshPathAnimation();
-        }
-
-        public void PushToChild(ObjectAnimator child)
-        {
-            foreach (var push in childPushers.Values)
-                push(child);
-        }
+        public void PushToChild(ObjectAnimator child) => Push(child);
 
         public void OnChildrenChanged()
         {
@@ -190,7 +168,8 @@ namespace Beatmap.Animations
         {
             if (!isActiveAndEnabled || Atsc.IsPlaying)
                 return;
-            DoUpdate();
+            if (TracksSystem.Active != null) TracksSystem.Active.EvaluateTracks();
+            ReceiveValues(false);
         }
 
         // Named tracks survive map loads; clear their animation and parenting state before reuse.
@@ -204,9 +183,9 @@ namespace Beatmap.Animations
             Track.ObjectParentTransform.localRotation = Quaternion.identity;
             Track.ObjectParentTransform.localScale = Vector3.one;
 
-            AnimatedProperties.Clear();
-            properties.Clear();
-            childPushers.Clear();
+            values = default;
+            pushed = default;
+            hasPushed = false;
             UpdateVersion = 0;
             Parents.Clear();
             Children.Clear();
@@ -225,118 +204,85 @@ namespace Beatmap.Animations
             }
         }
 
-        private void AddPointDef(IPointDefinition.UntypedParams p, string key, BaseCustomEvent source)
+        // Whether this track has AnimateTrack events for a property, written with the given spelling.
+        internal bool HasProperty(PropertyNames name, bool legacy) => State != null && State.HasValue(name, legacy);
+
+        internal bool HasProperty(PropertyNames name) => State != null && State.HasValue(name);
+
+        // An AnimateTrack value at any song-BPM beat. False before the property's first event, or after it was cleared.
+        internal bool TryRead(PropertyNames name, float songBpmTime, out TracksValue value)
         {
-            switch (key)
+            value = default;
+            if (State == null || !State.HasValue(name)) return false;
+            var result = Host.ValueAt(songBpmTime, State.Key, name);
+            if (result is not { } found) return false;
+            value = found;
+            return true;
+        }
+
+        internal bool TryRead(PropertyNames name, bool legacy, float songBpmTime, out TracksValue value)
+        {
+            value = default;
+            return HasProperty(name, legacy) && TryRead(name, songBpmTime, out value);
+        }
+
+        internal float GetTransformAnchorTime(PropertyNames name, float songBpmTime) =>
+            State == null ? songBpmTime : AnimationEventCompiler.GetTransformAnchorTime(State, name, songBpmTime);
+
+        private void Push(ObjectAnimator child)
+        {
+            if (State == null) return;
+            ref readonly var v = ref values;
+            var target = child.TargetType;
+            var transformTarget = target == ObjectAnimator.TargetTypes.Transform;
+
+            if (v.Dissolve is { } dissolve) child.Opacity.Add(dissolve);
+            if (v.DissolveArrow is { } dissolveArrow) child.OpacityArrow.Add(dissolveArrow);
+            if (v.LocalRotation is { } localRotation) child.LocalRotation.Add(localRotation.ToUnity());
+
+            // V2 _rotation turns every target; V3 rotation only turns transforms.
+            if (v.Rotation is { } rotation && (transformTarget || State.ValueLegacy[(int)PropertyNames.Rotation]))
+                child.WorldRotation.Add(rotation.ToUnity());
+            if (v.OffsetRotation is { } offsetRotation) child.WorldRotation.Add(offsetRotation.ToUnity());
+
+            if (v.Position is { } position)
             {
-                case AnimationPropertyKeys.LegacyDissolveKey:
-                case AnimationPropertyKeys.DissolveKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.Opacity.Add(f), PointDataParsers.ParseFloat, p, 1);
-                    break;
-                case AnimationPropertyKeys.LegacyDissolveArrowKey:
-                case AnimationPropertyKeys.DissolveArrowKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.OpacityArrow.Add(f), PointDataParsers.ParseFloat, p, 1);
-                    break;
-                case AnimationPropertyKeys.LegacyLocalRotationKey:
-                case AnimationPropertyKeys.LocalRotationKey:
-                    AddPointDef<Quaternion>(source, (ObjectAnimator animator, Quaternion v) => animator.LocalRotation.Add(v), PointDataParsers.ParseQuaternion, p, Quaternion.identity);
-                    break;
-                case AnimationPropertyKeys.RotationKey:
-                    AddPointDef<Quaternion>(source, (ObjectAnimator animator, Quaternion v) => { if (animator.TargetType == ObjectAnimator.TargetTypes.Transform) animator.WorldRotation.Add(v); }, PointDataParsers.ParseQuaternion, p, Quaternion.identity);
-                    break;
-                case AnimationPropertyKeys.LegacyRotationKey:
-                case AnimationPropertyKeys.OffsetWorldRotationKey:
-                    AddPointDef<Quaternion>(source, (ObjectAnimator animator, Quaternion v) => animator.WorldRotation.Add(v), PointDataParsers.ParseQuaternion, p, Quaternion.identity);
-                    break;
-                case AnimationPropertyKeys.LegacyPositionKey:
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) => animator.OffsetPosition.Add(v * BeatmapConstant.LaneSize), PointDataParsers.ParseVector3, p, Vector3.zero);
-                    break;
-                case AnimationPropertyKeys.OffsetPositionKey:
-                    // Convert gameplay offsets from lane units to world units.
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) => { if (animator.TargetType == ObjectAnimator.TargetTypes.GameplayObject) animator.OffsetPosition.Add(v * BeatmapConstant.LaneSize); }, PointDataParsers.ParseVector3, p, Vector3.zero);
-                    break;
-                case AnimationPropertyKeys.LegacyLocalPositionKey:
-                    AddPointDef<Vector3>(
-                        source,
-                        (ObjectAnimator animator, Vector3 v) =>
-                        {
-                            if (animator.TargetType == ObjectAnimator.TargetTypes.Transform)
-                                animator.LocalPosition.Add(v * BeatmapConstant.LaneSize);
-                        },
-                        PointDataParsers.ParseVector3,
-                        p,
-                        Vector3.zero);
-                    break;
-                case AnimationPropertyKeys.LocalPositionKey:
-                    AddPointDef<Vector3>(
-                        source,
-                        (ObjectAnimator animator, Vector3 v) =>
-                        {
-                            if (animator.TargetType == ObjectAnimator.TargetTypes.Transform)
-                                animator.LocalPosition.Add(v);
-                        },
-                        PointDataParsers.ParseVector3,
-                        p,
-                        Vector3.zero);
-                    break;
-                case AnimationPropertyKeys.PositionKey:
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) =>
-                    {
-                        if (animator.TargetType == ObjectAnimator.TargetTypes.Transform)
-                        {
-                            animator.WorldPosition.Add(v);
-                        }
-                    }, PointDataParsers.ParseVector3, p, Vector3.zero);
-                    break;
-                case AnimationPropertyKeys.LegacyScaleKey:
-                case AnimationPropertyKeys.ScaleKey:
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) => animator.Scale.Add(v), PointDataParsers.ParseVector3, p, Vector3.one);
-                    break;
-                case AnimationPropertyKeys.LegacyColorKey:
-                case AnimationPropertyKeys.ColorKey:
-                    AddPointDef<Color>(source, (ObjectAnimator animator, Color v) => { if (animator.TargetType != ObjectAnimator.TargetTypes.Transform) animator.Colors.Add(v); }, PointDataParsers.ParseColor, p, Color.white);
-                    break;
-                case AnimationPropertyKeys.LegacyTimeKey:
-                case AnimationPropertyKeys.TimeKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.SetLifeTime(f), PointDataParsers.ParseFloat, p, -1);
-                    break;
-                case AnimationPropertyKeys.LegacyInteractableKey:
-                case AnimationPropertyKeys.InteractableKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.Interactable.Add(f), PointDataParsers.ParseFloat, p, 1);
-                    break;
+                // V2 _position offsets every target in lane units; V3 position places transforms in world space.
+                if (State.ValueLegacy[(int)PropertyNames.Position])
+                    child.OffsetPosition.Add(position.ToUnity() * BeatmapConstant.LaneSize);
+                else if (transformTarget)
+                    child.WorldPosition.Add(position.ToUnity());
             }
-        }
 
-        private void AddPointDef<T>(BaseCustomEvent source, Action<ObjectAnimator, T> _setter, PointDefinition<T>.Parser parser, IPointDefinition.UntypedParams p, T _default) where T : struct
-        {
-            if (AnimateProperty<T>.SkipsMissingPointDefinition(p, source))
-                return;
+            // Convert gameplay offsets from lane units to world units.
+            if (v.OffsetPosition is { } offsetPosition && target == ObjectAnimator.TargetTypes.GameplayObject)
+                child.OffsetPosition.Add(offsetPosition.ToUnity() * BeatmapConstant.LaneSize);
 
-            Action<T> setter = (v) => { for (var i = 0; i < CachedChildren.Count; ++i) { _setter(CachedChildren[i], v); } };
-
-            var animateProperty = GetAnimateProperty<T>(p.Key, setter, _default);
-            animateProperty.AddPointDef(parser, p, source);
-            childPushers[p.Key] = child =>
+            if (v.LocalPosition is { } localPosition && transformTarget)
             {
-                var time = Atsc.CurrentJsonTime;
-                if (time >= animateProperty.StartTime)
-                {
-                    _setter(child, animateProperty.GetLerpedValue(time));
-                }
-            };
-        }
-
-        private AnimateProperty<T> GetAnimateProperty<T>(string key, Action<T> setter, T _default) where T : struct
-        {
-            if (!AnimatedProperties.ContainsKey(key))
-            {
-                AnimatedProperties[key] = new AnimateProperty<T>(
-                    new List<PointDefinition<T>>(),
-                    setter,
-                    _default
-                );
+                child.LocalPosition.Add(State.ValueLegacy[(int)PropertyNames.LocalPosition]
+                    ? localPosition.ToUnity() * BeatmapConstant.LaneSize
+                    : localPosition.ToUnity());
             }
-            return AnimatedProperties[key] as AnimateProperty<T>;
+
+            if (v.Scale is { } scale) child.Scale.Add(scale.ToUnity());
+            if (v.Color is { } color && !transformTarget) child.Colors.Add(color.ToUnityColor());
+            if (v.Time is { } time) child.SetLifeTime(time);
+            if (v.Cuttable is { } cuttable) child.Interactable.Add(cuttable);
         }
+
+        private static bool SameValues(in TrackValues a, in TrackValues b) =>
+            a.Position == b.Position
+            && a.OffsetPosition == b.OffsetPosition
+            && a.Rotation == b.Rotation
+            && a.OffsetRotation == b.OffsetRotation
+            && a.Scale == b.Scale
+            && a.LocalRotation == b.LocalRotation
+            && a.LocalPosition == b.LocalPosition
+            && a.Dissolve == b.Dissolve
+            && a.DissolveArrow == b.DissolveArrow
+            && a.Time == b.Time
+            && a.Cuttable == b.Cuttable
+            && a.Color == b.Color;
     }
 }

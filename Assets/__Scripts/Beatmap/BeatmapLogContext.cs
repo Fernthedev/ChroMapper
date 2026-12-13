@@ -1,6 +1,5 @@
 using System;
 using System.Globalization;
-using Beatmap.Animations;
 using Beatmap.Base;
 using Beatmap.Base.Customs;
 using SimpleJSON;
@@ -59,16 +58,14 @@ namespace Beatmap
         private readonly string pointDefinition;
         private readonly float beat;
 
-        internal AnimationLogContext(
-            IPointDefinition.UntypedParams parameters,
-            BaseCustomEvent source)
+        internal AnimationLogContext(BaseObject source, string property, JSONNode points)
         {
-            this.source = source ?? parameters.LogSource;
-            property = parameters.Key;
-            pointDefinition = parameters.Points is JSONString named
+            this.source = source;
+            this.property = property;
+            pointDefinition = points is JSONString named
                 ? named.Value
                 : null;
-            beat = parameters.Time;
+            beat = source?.JsonTime ?? 0f;
         }
 
         internal string Describe(int pointIndex = -1)

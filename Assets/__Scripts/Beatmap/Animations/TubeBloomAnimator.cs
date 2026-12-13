@@ -3,12 +3,13 @@ using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 
+using Beatmap.Animations.Tracks;
 using Beatmap.Base.Customs;
 using SimpleJSON;
 
 namespace Beatmap.Animations
 {
-    public class TubeBloomAnimator : MonoBehaviour
+    public class TubeBloomAnimator : MonoBehaviour, ITracksDriven
     {
         private const string ComponentKey = "TubeBloomPrePassLight";
         private const string ColorAlphaMultiplierKey = "colorAlphaMultiplier";
@@ -16,15 +17,37 @@ namespace Beatmap.Animations
 
         public AudioTimeSyncController Atsc;
 
-        private readonly Dictionary<string, AnimateProperty<float>> animatedProperties = new();
+        private readonly Dictionary<string, ComponentAnimationTimeline> animatedProperties = new();
         private readonly Dictionary<string, float[]> baselines = new();
         // Keep a reusable snapshot so removing events can delete dictionary entries during iteration.
-        private readonly List<KeyValuePair<string, AnimateProperty<float>>> properties = new(2);
+        private readonly List<KeyValuePair<string, ComponentAnimationTimeline>> properties = new(2);
         private ParametricBloomFogLightController[] controllers = Array.Empty<ParametricBloomFogLightController>();
         private TrackAnimator trackAnimator;
         private bool resolved;
 
-        private void Awake() => trackAnimator = GetComponent<TrackAnimator>();
+        private void Awake()
+        {
+            trackAnimator = GetComponent<TrackAnimator>();
+            if (TracksSystem.Active != null) TracksSystem.Active.Register(this);
+        }
+
+        private void OnDestroy()
+        {
+            if (TracksSystem.Active != null) TracksSystem.Active.Unregister(this);
+            foreach (var property in animatedProperties.Values) property.Dispose();
+        }
+
+        bool ITracksDriven.IsDriven => isActiveAndEnabled;
+
+        // Driven by TracksSystem each frame.
+        void ITracksDriven.TracksTick(float songBpmTime) => PushAt(songBpmTime);
+
+        private void RemoveProperty(string key)
+        {
+            if (!animatedProperties.TryGetValue(key, out var property)) return;
+            property.Dispose();
+            animatedProperties.Remove(key);
+        }
 
         public void AddEvent(BaseCustomEvent ev, bool refresh = true)
         {
@@ -32,13 +55,6 @@ namespace Beatmap.Animations
 
             foreach (var jprop in component)
             {
-                if (jprop.Value == null || jprop.Value.IsNull)
-                {
-                    animatedProperties.Remove(jprop.Key);
-
-                    continue;
-                }
-
                 switch (jprop.Key)
                 {
                     case ColorAlphaMultiplierKey:
@@ -48,22 +64,11 @@ namespace Beatmap.Animations
                         continue;
                 }
 
-                var p = new IPointDefinition.UntypedParams
-                {
-                    Key = jprop.Key,
-                    Points = jprop.Value,
-                    Easing = ev.DataEasing,
-                    Time = ev.JsonTime,
-                    Duration = ev.DataDuration ?? 0,
-                    TimeBegin = ev.JsonTime,
-                    TimeEnd = ev.JsonTime + (ev.DataDuration ?? 0),
-                    Repeat = ev.DataRepeat ?? 0
-                };
-
-                if (AnimateProperty<float>.SkipsMissingPointDefinition(p, ev))
-                    continue;
-
-                GetProperty(jprop.Key).AddPointDef(PointDataParsers.ParseFloat, p, ev);
+                // Null points stop the animation and leave the current value in place. Points that fail to
+                // load are logged and skipped; do not keep an empty property for them.
+                var property = GetProperty(jprop.Key);
+                if (!property.Add(ev, jprop.Key, jprop.Value, false) && property.IsEmpty)
+                    RemoveProperty(jprop.Key);
             }
 
             if (refresh) RefreshProperties();
@@ -77,11 +82,11 @@ namespace Beatmap.Animations
             foreach (var pair in properties)
             {
                 var prop = pair.Value;
-                prop.RemoveEvent(ev);
-                if (prop.IsEmpty())
+                prop.Remove(ev);
+                if (prop.IsEmpty)
                 {
                     RestoreBaseline(pair.Key);
-                    animatedProperties.Remove(pair.Key);
+                    RemoveProperty(pair.Key);
                 }
             }
 
@@ -94,21 +99,16 @@ namespace Beatmap.Animations
         {
             properties.Clear();
             foreach (var pair in animatedProperties)
-            {
-                pair.Value.Sort();
                 properties.Add(pair);
-            }
 
             enabled = properties.Count > 0;
         }
-
-        private void Update() => PushAt(Atsc != null ? Atsc.CurrentJsonTime : 0);
 
         // Apply stopped-time seeks before the frame renders.
         public void PushOnStoppedTimeChanged()
         {
             if (!isActiveAndEnabled || Atsc == null || Atsc.IsPlaying) return;
-            PushAt(Atsc.CurrentJsonTime);
+            PushAt(Atsc.CurrentSongBpmTime);
         }
 
         private void PushAt(float time)
@@ -127,7 +127,7 @@ namespace Beatmap.Animations
             {
                 if (time >= pair.Value.StartTime)
                 {
-                    pair.Value.UpdateProperty(time);
+                    WriteParam(pair.Key, pair.Value.Evaluate(time));
                 }
                 else
                 {
@@ -179,6 +179,7 @@ namespace Beatmap.Animations
         // Named tracks survive map loads; discard the previous map's lights, animations, and captured values.
         public void ResetForMapLoad()
         {
+            foreach (var property in animatedProperties.Values) property.Dispose();
             animatedProperties.Clear();
             baselines.Clear();
             properties.Clear();
@@ -187,17 +188,14 @@ namespace Beatmap.Animations
             enabled = false;
         }
 
+        // Component events run on song-BPM beats, which BPM edits move.
         public void RefreshBpmTiming()
         {
-            foreach (var pair in properties)
-            {
-                pair.Value.RefreshBpmTiming();
-            }
-
+            foreach (var pair in properties) pair.Value.RefreshTiming();
             PushOnStoppedTimeChanged();
         }
 
-        private AnimateProperty<float> GetProperty(string key)
+        private ComponentAnimationTimeline GetProperty(string key)
         {
             if (!animatedProperties.TryGetValue(key, out var prop))
             {
@@ -207,9 +205,7 @@ namespace Beatmap.Animations
                     baselines[key] = controllers.Select(controller => ReadParam(controller, key)).ToArray();
                 }
 
-                prop = new AnimateProperty<float>(
-                    new List<PointDefinition<float>>(),
-                    value => WriteParam(key, value),
+                prop = new ComponentAnimationTimeline(
                     baselines.TryGetValue(key, out var values) && values.Length > 0 ? values[0] : 0f);
                 animatedProperties[key] = prop;
             }

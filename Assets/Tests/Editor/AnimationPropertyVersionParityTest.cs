@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
@@ -7,6 +8,8 @@ using Beatmap.Containers;
 using NUnit.Framework;
 using SimpleJSON;
 using Tests.Infrastructure;
+using TracksRs;
+using TracksRs.Unity;
 using UnityEngine;
 using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
@@ -34,15 +37,13 @@ namespace Tests.Editor
             data[Key(version, "duration")] = 4;
             data[Key(version, "time")] = JSON.Parse("[0.25]");
             yield return Load(version, null, Event(version, "AnimateTrack", data));
-            var properties = Object.FindAnyObjectByType<TracksManager>()
-                .GetAnimationTrack("versionProperties").AnimatedProperties;
-            CheckProperties(properties, version, "", 2f);
-            var interactable = (AnimateProperty<float>)properties[Key(version, "interactable")];
-            Assert.That(interactable.GetLerpedValue(0f), Is.EqualTo(1f));
-            Assert.That(interactable.GetLerpedValue(2f), Is.EqualTo(0.5f));
-            Assert.That(interactable.GetLerpedValue(5f), Is.EqualTo(0f));
-            Assert.That(((AnimateProperty<float>)properties[Key(version, "time")]).GetLerpedValue(2f),
-                Is.EqualTo(0.25f));
+            var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack("versionProperties");
+            CheckProperties(key => TrackValueReader.Read(track, key, 2f), version);
+            var interactable = Key(version, "interactable");
+            Assert.That(TrackValueReader.ReadFloat(track, interactable, 0f, -1f), Is.EqualTo(1f));
+            Assert.That(TrackValueReader.ReadFloat(track, interactable, 2f, -1f), Is.EqualTo(0.5f));
+            Assert.That(TrackValueReader.ReadFloat(track, interactable, 5f, -1f), Is.EqualTo(0f));
+            Assert.That(TrackValueReader.ReadFloat(track, Key(version, "time"), 2f, -1f), Is.EqualTo(0.25f));
         }
 
         [UnityTest]
@@ -74,13 +75,16 @@ namespace Tests.Editor
             var atsc = Object.FindAnyObjectByType<AudioTimeSyncController>();
             atsc.MoveToJsonTime(19.99f);
             yield return null;
+            var tracksManager = Object.FindAnyObjectByType<TracksManager>();
             foreach (var note in Object.FindObjectsByType<NoteContainer>(FindObjectsSortMode.None))
             {
-                var prefix = note.NoteData.CustomTrack.Value == "versionPath" ? "track_" : "";
-                var properties = note.Animator.AnimatedProperties;
-                CheckProperties(properties, version, prefix, atsc.CurrentSongBpmTime);
-                Assert.That(((AnimateProperty<Vector3>)properties[prefix + Key(version, "definitePosition")])
-                    .GetLerpedValue(atsc.CurrentSongBpmTime), Is.EqualTo(new Vector3(3, 4, 5)));
+                // Every value is constant, so any point in the note's lifetime reads the same.
+                var values = note.NoteData.CustomTrack.Value == "versionPath"
+                    ? TrackValueReader.TrackPath(tracksManager.GetAnimationTrack("versionPath"), 0.5f)
+                    : TrackValueReader.OwnPath(note.NoteData, 0.5f);
+                CheckProperties(key => TrackValueReader.ReadPath(values, key), version);
+                Assert.That(TrackValueReader.ReadPath(values, Key(version, "definitePosition"))?.AsVector3().ToUnity(),
+                    Is.EqualTo(new Vector3(3, 4, 5)));
             }
             Assert.That(Object.FindObjectsByType<NoteContainer>(FindObjectsSortMode.None).Length, Is.EqualTo(2));
         }
@@ -131,28 +135,22 @@ namespace Tests.Editor
             [Key(version, "interactable")] = JSON.Parse("[[1,0],[0,1]]")
         };
 
-        private static void CheckProperties(Dictionary<string, IAnimateProperty> properties, int version,
-            string prefix, float time)
+        // read returns a property's value by its map key, or null when it is unset.
+        private static void CheckProperties(Func<string, TracksValue?> read, int version)
         {
-            var interactable = prefix + Key(version, "interactable");
-            Assert.That(properties.ContainsKey(interactable), Is.True,
-                $"V{version} {interactable} was silently dropped.");
-            Assert.That(((AnimateProperty<float>)properties[interactable]).GetLerpedValue(time),
-                Is.InRange(0f, 1f));
-            Assert.That(((AnimateProperty<Vector3>)properties[prefix + OffsetKey(version)]).GetLerpedValue(time),
-                Is.EqualTo(new Vector3(1, 2, 3)));
-            Assert.That(Quaternion.Angle(((AnimateProperty<Quaternion>)properties[prefix + RotationKey(version)])
-                .GetLerpedValue(time), Quaternion.Euler(10, 20, 30)), Is.LessThan(0.01f));
-            Assert.That(Quaternion.Angle(((AnimateProperty<Quaternion>)properties[prefix + Key(version, "localRotation")])
-                .GetLerpedValue(time), Quaternion.Euler(30, 20, 10)), Is.LessThan(0.01f));
-            Assert.That(((AnimateProperty<Vector3>)properties[prefix + Key(version, "scale")]).GetLerpedValue(time),
-                Is.EqualTo(new Vector3(2, 3, 4)));
-            Assert.That(((AnimateProperty<Color>)properties[prefix + Key(version, "color")]).GetLerpedValue(time),
+            var interactable = Key(version, "interactable");
+            Assert.That(read(interactable), Is.Not.Null, $"V{version} {interactable} was silently dropped.");
+            Assert.That(read(interactable).Value.AsFloat(), Is.InRange(0f, 1f));
+            Assert.That(read(OffsetKey(version)).Value.AsVector3().ToUnity(), Is.EqualTo(new Vector3(1, 2, 3)));
+            Assert.That(Quaternion.Angle(read(RotationKey(version)).Value.AsQuaternion().ToUnity(),
+                Quaternion.Euler(10, 20, 30)), Is.LessThan(0.01f));
+            Assert.That(Quaternion.Angle(read(Key(version, "localRotation")).Value.AsQuaternion().ToUnity(),
+                Quaternion.Euler(30, 20, 10)), Is.LessThan(0.01f));
+            Assert.That(read(Key(version, "scale")).Value.AsVector3().ToUnity(), Is.EqualTo(new Vector3(2, 3, 4)));
+            Assert.That(read(Key(version, "color")).Value.AsVector4().ToUnityColor(),
                 Is.EqualTo(new Color(0.2f, 0.3f, 0.4f, 0.5f)));
-            Assert.That(((AnimateProperty<float>)properties[prefix + Key(version, "dissolve")]).GetLerpedValue(time),
-                Is.EqualTo(0.6f));
-            Assert.That(((AnimateProperty<float>)properties[prefix + Key(version, "dissolveArrow")]).GetLerpedValue(time),
-                Is.EqualTo(0.7f));
+            Assert.That(read(Key(version, "dissolve")).Value.AsFloat(), Is.EqualTo(0.6f));
+            Assert.That(read(Key(version, "dissolveArrow")).Value.AsFloat(), Is.EqualTo(0.7f));
         }
 
         private static string Key(int version, string name) => version == 2 ? "_" + name : name;

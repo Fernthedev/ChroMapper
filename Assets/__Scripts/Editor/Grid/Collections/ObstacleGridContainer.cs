@@ -134,10 +134,9 @@ public class ObstacleGridContainer : BeatmapObjectContainerCollection<BaseObstac
         // An AnimateTrack time property can keep a wall inside its animated lifetime after its raw spawn
         // window ends. During a stopped seek, retain walls whose evaluated normalized time remains in [0,1].
         // Ordinary expired walls still use the raw window.
-        var jsonTime = BeatmapContext.Atsc.CurrentJsonTime;
         var toSpawn = SpawnSortedObjects.Where(o =>
             GetSpawnTime(o) <= time
-                && (time < GetDespawnTime(o) || HasFrozenLifetimeAtSeek(o, time, jsonTime)));
+                && (time < GetDespawnTime(o) || HasFrozenLifetimeAtSeek(o, time)));
         foreach (var obj in toSpawn)
         {
             if (!obj.HasMatchingTrack(TrackFilterID)) continue;
@@ -157,19 +156,19 @@ public class ObstacleGridContainer : BeatmapObjectContainerCollection<BaseObstac
 
     // Heck uses the first authored track with a time property, even if its value does not freeze the wall.
     // Only tracks without a time property fall through to the next track.
-    private bool HasFrozenLifetimeAtSeek(BaseObstacle obj, float songBpmTime, float jsonTime)
+    private bool HasFrozenLifetimeAtSeek(BaseObstacle obj, float songBpmTime)
     {
         if (obj.SongBpmTime > songBpmTime) return false;
         switch (obj.CustomTrack)
         {
             case SimpleJSON.JSONString name:
-                return TryGetTimeProperty(name.Value, jsonTime, out var single)
+                return TryGetTimeProperty(name.Value, songBpmTime, out var single)
                     && single >= 0f && single <= 1f;
             case SimpleJSON.JSONArray tracks:
                 foreach (var node in tracks.Children)
                 {
                     if (node is SimpleJSON.JSONString trackName
-                        && TryGetTimeProperty(trackName.Value, jsonTime, out var normalTime))
+                        && TryGetTimeProperty(trackName.Value, songBpmTime, out var normalTime))
                     {
                         return normalTime >= 0f && normalTime <= 1f;
                     }
@@ -180,25 +179,20 @@ public class ObstacleGridContainer : BeatmapObjectContainerCollection<BaseObstac
         }
     }
 
-    private bool TryGetTimeProperty(string trackName, float jsonTime, out float normalized)
+    private bool TryGetTimeProperty(string trackName, float songBpmTime, out float normalized)
     {
         normalized = float.NaN;
         if (!tracksManager.TryGetAnimationTrack(trackName, out var animator) || animator == null)
             return false;
-        foreach (var key in timePropertyKeys)
-        {
-            if (animator.AnimatedProperties.TryGetValue(key, out var property)
-                && property is Beatmap.Animations.AnimateProperty<float> timeProperty
-                && !timeProperty.IsEmpty())
-            {
-                normalized = timeProperty.GetLerpedValue(jsonTime);
-                return true;
-            }
-        }
-        return false;
-    }
+        if (!animator.HasProperty(TracksRs.PropertyNames.Time))
+            return false;
 
-    private static readonly string[] timePropertyKeys = { "_time", "time" };
+        // Before the first time event the override is off, which reads as -1.
+        normalized = animator.TryRead(TracksRs.PropertyNames.Time, songBpmTime, out var value)
+            ? value.AsFloat()
+            : -1f;
+        return true;
+    }
 
     protected override void HandleObjectSpawned(BaseObject _, bool __ = false) =>
         countersPlus.UpdateStatistic(CountersPlusStatistic.Obstacles);

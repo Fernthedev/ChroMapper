@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using Beatmap.Animations;
+using Beatmap.Animations.Tracks;
 using Beatmap.Base;
 using Beatmap.Containers;
 using Beatmap.Enums;
@@ -21,7 +22,10 @@ public class TracksManager : MonoBehaviour
     private readonly Stack<Track> trackPool = new();
     private readonly Dictionary<Vector3, Track> loadedTracks = new();
     private readonly Dictionary<string, TrackAnimator> animationTracks = new();
-    internal readonly ObjectPathAnimationRegistry PathAnimations = new();
+    private TracksRuntimeHost runtime;
+
+    // The tracks-rs state for this scene: base values, named tracks and the event timelines.
+    public TracksRuntimeHost Runtime => runtime;
 
     private readonly List<BeatmapObjectContainerCollection> objectContainerCollections = new();
 
@@ -32,8 +36,12 @@ public class TracksManager : MonoBehaviour
     private float lowestRotation;
     private float highestRotation;
 
-    // Bind scene-owned camera and NJS references once so base-provider evaluation can use them without per-frame scene searches.
-    private void Awake() => BaseProviderManager.BindSceneReferences(cameraManager, vNjsProvider);
+    // Bind scene-owned camera and NJS references once so base values can be read without per-frame scene searches.
+    private void Awake()
+    {
+        runtime = new TracksRuntimeHost(cameraManager, vNjsProvider);
+        gameObject.GetOrAddComponent<TracksSystem>().Bind(runtime, atsc);
+    }
 
     private void Start()
     {
@@ -108,9 +116,11 @@ public class TracksManager : MonoBehaviour
         animator.enabled = false;
         animator.Atsc = atsc;
         animator.Track = track;
+        animator.Name = name;
         animator.Track.vNjsProvider = vNjsProvider;
         animator.Track.enabled = true;
-        atsc.OnTimeChangedEarly += animator.PushOnStoppedTimeChanged;
+        // TracksSystem pushes track values each frame and on stopped seeks.
+        animator.Bind(runtime.Events.GetTrack(name));
 
         animationTracks.Add(name, animator);
         return animator;
@@ -146,6 +156,8 @@ public class TracksManager : MonoBehaviour
 
     private void OnDestroy()
     {
+        runtime?.Dispose();
+        runtime = null;
         if (atsc == null) return;
         foreach (var animator in animationTracks.Values)
         {
@@ -154,7 +166,6 @@ public class TracksManager : MonoBehaviour
             if (animator == null)
                 continue;
 
-            atsc.OnTimeChangedEarly -= animator.PushOnStoppedTimeChanged;
             var fogAnimator = animator.GetComponent<FogAnimator>();
             if (fogAnimator != null)
             {
@@ -202,9 +213,8 @@ public class TracksManager : MonoBehaviour
     // so reused tracks start with fresh map state.
     public void ResetAnimationTracks()
     {
-        PathAnimations.Reset();
-        // Reset shared smoothed-base state even when the incoming map has no named animation tracks.
-        BaseProviderManager.ResetForMapLoad();
+        // Discard the previous map's events and track values. Track keys and their animators are reused.
+        runtime.ResetForMapLoad();
 
         foreach (var animator in animationTracks.Values)
         {
@@ -259,7 +269,8 @@ public class TracksManager : MonoBehaviour
 
     public void RefreshBpmTiming(float jsonTime)
     {
-        PathAnimations.RefreshBpmTiming();
+        // Every animation event starts at a song-BPM beat, which BPM edits move.
+        runtime.Events.RefreshTiming();
         var changedSongTime = (float)BeatSaberSongContainer.Instance.Map.JsonTimeToSongBpmTime(jsonTime);
         foreach (var collection in objectContainerCollections)
         {
@@ -276,11 +287,6 @@ public class TracksManager : MonoBehaviour
 
         foreach (var track in animationTracks.Values)
         {
-            foreach (var property in track.AnimatedProperties.Values)
-            {
-                property.RefreshBpmTiming();
-            }
-
             track.PushOnStoppedTimeChanged();
             var fog = track.GetComponent<FogAnimator>();
             if (fog != null)

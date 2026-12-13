@@ -441,12 +441,14 @@ namespace Tests.Editor
             // property must resolve the two same-beat events in file order: the 696969 hide first, the
             // instant 1337 show second — Heck's Property.Init makes the last applied event the base.
             var runwayTrack = FindTrackAnimator("TrackConstructionParent1");
-            var runwayPosition = (AnimateProperty<Vector3>)runwayTrack.AnimatedProperties["_position"];
+            var runwayZ = runwayTrack.TryRead(TracksRs.PropertyNames.Position, true, 0f, out var runwayPosition)
+                ? runwayPosition.AsVector3().Z
+                : float.NaN;
             Assert.That(
-                runwayPosition.GetLerpedValue(0f).z,
+                runwayZ,
                 Is.EqualTo(1337f).Within(0.01f),
                 $"TrackConstructionParent1's beat-0 instant AnimateTrack lost to the 696969 hide at the same " +
-                $"beat (evaluated z {runwayPosition.GetLerpedValue(0f).z}); same-time events must resolve in " +
+                $"beat (evaluated z {runwayZ}); same-time events must resolve in " +
                 "file order, not whatever List.Sort leaves behind.");
 
             var runwayTrackConstruction = SingleEnhancedTarget("TrackConstruction1", "duplicated TrackConstruction runway");

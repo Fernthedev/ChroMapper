@@ -18,7 +18,7 @@ public class LightPairRotationEffect : BasicMovementEffect<LightPairRotationStat
         positionSampler = sampler;
     }
 
-    private float GetUnanimatedPositionZ(float jsonTime) => Visual.transform.position.z;
+    private float GetUnanimatedPositionZ(float songBpmTime) => Visual.transform.position.z;
 
     private void Awake()
     {
@@ -176,9 +176,9 @@ public class LightPairRotationEffect : BasicMovementEffect<LightPairRotationStat
             current.RandomStartRotation = callbackFrame % 360;
             if (Visual.UseZPositionForAngleOffset)
             {
+                // The sampler reads animated tracks at the callback's song-BPM beat.
                 var callbackBeat = Atsc.GetBeatFromSeconds(current.CallbackSeconds);
-                var jsonTime = (float)BeatSaberSongContainer.Instance.Map.SongBpmTimeToJsonTime(callbackBeat);
-                var positionZ = positionSampler(jsonTime);
+                var positionZ = positionSampler(callbackBeat);
                 current.RandomStartRotation += positionZ * Visual.ZPositionAngleOffsetScale;
             }
         }

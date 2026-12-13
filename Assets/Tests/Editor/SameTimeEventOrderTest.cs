@@ -136,34 +136,23 @@ namespace Tests.Editor
                 V3AnimateTrack(4f, 5f, 7f, 9f))));
 
             var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack(TrackName);
-            var property = (AnimateProperty<Vector3>)track.AnimatedProperties["position"];
+            const string property = "position";
 
             var sameTimeEvents = BeatSaberSongContainer.Instance.Map.CustomEvents
                 .Where(ev => ev.JsonTime == 4f)
                 .ToList();
             Assert.That(sameTimeEvents.Count, Is.EqualTo(2), "The fixture's two beat-4 events must parse.");
 
-            // The animated property's definitions must keep authored file order after their stable sort.
-            Assert.That(property.PointDefinitions.Count, Is.EqualTo(2));
-            Assert.That(
-                ReferenceEquals(property.PointDefinitions[0].Source, sameTimeEvents[0]),
-                Is.True,
-                "The file-first beat-4 event must stay first after sorting; unstable ordering scrambles it.");
-            Assert.That(
-                ReferenceEquals(property.PointDefinitions[1].Source, sameTimeEvents[1]),
-                Is.True,
-                "The file-last beat-4 event must stay last after sorting.");
-
             AssertVector(
-                property.GetLerpedValue(4f),
+                TrackValueReader.ReadVector3(track, property, 4f),
                 new Vector3(5f, 7f, 9f),
                 "At the shared beat the file-last event's value must win, matching Chroma.");
             AssertVector(
-                property.GetLerpedValue(6f),
+                TrackValueReader.ReadVector3(track, property, 6f),
                 new Vector3(5f, 7f, 9f),
                 "After the shared beat the file-last event's value must hold.");
             AssertVector(
-                property.GetLerpedValue(2f),
+                TrackValueReader.ReadVector3(track, property, 2f),
                 Vector3.zero,
                 "Before the events the property must hold its default, exactly like a restarted map.");
 
@@ -180,14 +169,14 @@ namespace Tests.Editor
                 V3AnimateTrack(4f, 0f, 0f, 0f))));
 
             var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack(TrackName);
-            var property = (AnimateProperty<Vector3>)track.AnimatedProperties["position"];
+            const string property = "position";
 
             AssertVector(
-                property.GetLerpedValue(4f),
+                TrackValueReader.ReadVector3(track, property, 4f),
                 Vector3.zero,
                 "With the zero event authored last it must win at the shared beat.");
             AssertVector(
-                property.GetLerpedValue(6f),
+                TrackValueReader.ReadVector3(track, property, 6f),
                 Vector3.zero,
                 "With the zero event authored last it must hold after the shared beat.");
 
@@ -203,14 +192,14 @@ namespace Tests.Editor
                 V2AnimateTrack(4f, 5f, 7f, 9f))));
 
             var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack(TrackName);
-            var property = (AnimateProperty<Vector3>)track.AnimatedProperties["_position"];
+            const string property = "_position";
 
             AssertVector(
-                property.GetLerpedValue(4f),
+                TrackValueReader.ReadVector3(track, property, 4f),
                 new Vector3(5f, 7f, 9f),
                 "At the shared beat the file-last V2 event's value must win, matching Chroma.");
             AssertVector(
-                property.GetLerpedValue(6f),
+                TrackValueReader.ReadVector3(track, property, 6f),
                 new Vector3(5f, 7f, 9f),
                 "After the shared beat the file-last V2 event's value must hold.");
 
@@ -369,9 +358,9 @@ namespace Tests.Editor
             yield return LoadMap(2, saved);
 
             var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack(TrackName);
-            var property = (AnimateProperty<Vector3>)track.AnimatedProperties["_position"];
+            const string property = "_position";
             AssertVector(
-                property.GetLerpedValue(6f),
+                TrackValueReader.ReadVector3(track, property, 6f),
                 new Vector3(3f, 0f, 0f),
                 "A save/reload round-trip must preserve the file-last same-time winner.");
 

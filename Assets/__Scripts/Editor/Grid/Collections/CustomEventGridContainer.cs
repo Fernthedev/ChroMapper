@@ -37,6 +37,7 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
     private readonly HashSet<TrackAnimator> pendingTrackAnimations = new();
     private readonly HashSet<FogAnimator> pendingFogAnimations = new();
     private readonly HashSet<TubeBloomAnimator> pendingTubeAnimations = new();
+    private readonly HashSet<TrackAnimator> pendingPathAnimations = new();
     private LegacyFogBinding legacyFogBinding;
 
     private void Start()
@@ -51,7 +52,6 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
 
     public void LoadAll()
     {
-        tracksManager.PathAnimations.Reset();
         EventsByTrack = new Dictionary<string, List<BaseCustomEvent>>();
         parentAssignments.Clear();
         playerAssignments.Clear();
@@ -63,6 +63,8 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
         var span = MapObjects.AsSpan();
 
         loadingEvents = true;
+        // Collect the timeline events and add them to tracks-rs in one call per timeline.
+        tracksManager.Runtime.Events.BeginBulk();
         foreach (var ev in span) AddCustomEvent(ev);
         loadingEvents = false;
         CompleteAnimationEventLoad();
@@ -74,13 +76,21 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
     // the preceding events before applying an assignment as well as at the end of loading.
     private void CompleteAnimationEventLoad()
     {
+        var events = tracksManager.Runtime.Events;
+        events.CommitBulk();
+        // Parenting flushes in the middle of loading; keep collecting the events that follow.
+        if (loadingEvents) events.BeginBulk();
+
         foreach (var animator in pendingTrackAnimations)
             animator.CompleteEventLoad();
         foreach (var animator in pendingFogAnimations)
             animator.CompleteEventLoad();
         foreach (var animator in pendingTubeAnimations)
             animator.CompleteEventLoad();
+        foreach (var animator in pendingPathAnimations)
+            animator.RefreshPathAnimations();
         pendingTrackAnimations.Clear();
+        pendingPathAnimations.Clear();
         pendingFogAnimations.Clear();
         pendingTubeAnimations.Clear();
     }
@@ -146,7 +156,7 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
 
             if (ev.Type == "AssignPathAnimation")
             {
-                tracksManager.PathAnimations.Remove(track, ev);
+                tracksManager.Runtime.Events.Remove(ev, track);
                 tracksManager.GetAnimationTrack(track).RefreshPathAnimations();
             }
 
@@ -218,8 +228,12 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
 
             if (ev.Type == "AssignPathAnimation")
             {
-                tracksManager.PathAnimations.Add(track, ev);
-                tracksManager.GetAnimationTrack(track).RefreshPathAnimations();
+                var at = tracksManager.GetAnimationTrack(track);
+                tracksManager.Runtime.Events.Add(ev, track);
+                if (loadingEvents)
+                    pendingPathAnimations.Add(at);
+                else
+                    at.RefreshPathAnimations();
             }
 
             if (ev.Type == "AnimateTrack")
@@ -401,7 +415,7 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
         {
             if (ev.Type != "AssignFogTrack" || ev.CustomTrack is not JSONString track) continue;
             var animator = GetFogAnimator(track.Value);
-            binding.Add(ev.JsonTime, animator);
+            binding.Add(ev, animator);
             if (controller == null) controller = animator;
             if (!legacyFogAnimators.Contains(animator)) legacyFogAnimators.Add(animator);
         }

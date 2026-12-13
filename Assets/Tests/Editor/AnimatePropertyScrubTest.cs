@@ -1,54 +1,73 @@
 using System;
 using System.Collections.Generic;
-using Beatmap.Animations;
-using Beatmap.Base.Customs;
 using NUnit.Framework;
-using SimpleJSON;
+using TracksRs;
+using TracksRs.Unity;
 using UnityEngine;
+using NativeTrack = TracksRs.Track;
+using TracksEasing = TracksRs.Easing;
 
 namespace Tests.Editor
 {
     // AnimatePropertyScrubTest constrains animation evaluation as a pure function of the requested beat, so seeking
     // backward, restarting at beat zero, and replaying a previously visited beat cannot inherit a later transform.
+    // It drives a standalone tracks-rs timeline the same way TracksRuntimeHost does (one beat = one second at 60 BPM).
     public class AnimatePropertyScrubTest
     {
+        private const float Bpm = 60f;
         private static readonly float[] SampleTimes = { 0f, 2f, 4f, 5f, 7.5f, 8f, 10f };
 
+        private BaseProviderContext context;
+        private TracksHolder holder;
+        private TimelineCoroutineManager timeline;
+        private TrackKey track;
+
+        [SetUp]
+        public void CreateTimeline()
+        {
+            context = new BaseProviderContext();
+            holder = new TracksHolder();
+            timeline = new TimelineCoroutineManager();
+            // The holder takes ownership of the track.
+            track = holder.AddTrack(new NativeTrack("scrub"));
+        }
+
+        [TearDown]
+        public void DisposeTimeline()
+        {
+            timeline.Dispose();
+            holder.Dispose();
+            context.Dispose();
+        }
+
         // ScrubbingBeforeFirstEventRestoresEveryPropertyDefault reproduces the stale-state leak for all values used by
-        // track/object animation: a later evaluation must not leave position, rotation, scale, color, or float state set.
+        // track/object animation: applying a later beat must not leave position, rotation, scale, color, or float
+        // state set once the timeline is applied before the first event.
         [Test]
         public void ScrubbingBeforeFirstEventRestoresEveryPropertyDefault()
         {
-            AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseVector3,
-                new Vector3(11f, 12f, 13f),
-                "[[20,30,40,0],[50,60,70,1]]",
-                (expected, actual) => Vector3.Distance(expected, actual) < 0.0001f,
-                "position");
-            AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseQuaternion,
-                Quaternion.Euler(11f, 12f, 13f),
-                "[[20,30,40,0],[50,60,70,1]]",
-                (expected, actual) => Quaternion.Angle(expected, actual) < 0.001f,
-                "rotation");
-            AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseVector3,
-                new Vector3(2f, 3f, 4f),
-                "[[5,6,7,0],[8,9,10,1]]",
-                (expected, actual) => Vector3.Distance(expected, actual) < 0.0001f,
-                "scale");
-            AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseColor,
-                new Color(0.1f, 0.2f, 0.3f, 0.4f),
-                "[[0.5,0.6,0.7,0.8,0],[0.9,1,0.8,0.7,1]]",
-                (expected, actual) => Vector4.Distance(expected, actual) < 0.0001f,
-                "color");
-            AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseFloat,
-                0.25f,
-                "[[0.75,0],[1,1]]",
-                (expected, actual) => Mathf.Abs(expected - actual) < 0.0001f,
-                "float");
+            AddEvent(PropertyNames.Position, TracksValueType.Vector3, 4f, 2f, "[[20,30,40,0],[50,60,70,1]]");
+            AddEvent(PropertyNames.Rotation, TracksValueType.Quaternion, 4f, 2f, "[[20,30,40,0],[50,60,70,1]]");
+            AddEvent(PropertyNames.Scale, TracksValueType.Vector3, 4f, 2f, "[[5,6,7,0],[8,9,10,1]]");
+            AddEvent(PropertyNames.Color, TracksValueType.Vector4, 4f, 2f, "[[0.5,0.6,0.7,0.8,0],[0.9,1,0.8,0.7,1]]");
+            AddEvent(PropertyNames.Dissolve, TracksValueType.Float, 4f, 2f, "[[0.75,0],[1,1]]");
+
+            timeline.Apply(5f, context, holder);
+            var animated = holder.GetTrack(track).GetValues();
+            Assert.That(animated.Position.HasValue, Is.True, "The position fixture did not animate.");
+            Assert.That(animated.Rotation.HasValue, Is.True, "The rotation fixture did not animate.");
+            Assert.That(animated.Scale.HasValue, Is.True, "The scale fixture did not animate.");
+            Assert.That(animated.Color.HasValue, Is.True, "The color fixture did not animate.");
+            Assert.That(animated.Dissolve.HasValue, Is.True, "The float fixture did not animate.");
+
+            // An unset value is what makes TrackAnimator restore the authored default.
+            timeline.Apply(0f, context, holder);
+            var restored = holder.GetTrack(track).GetValues();
+            Assert.That(restored.Position.HasValue, Is.False, "Seeking before the first position event retained a later value.");
+            Assert.That(restored.Rotation.HasValue, Is.False, "Seeking before the first rotation event retained a later value.");
+            Assert.That(restored.Scale.HasValue, Is.False, "Seeking before the first scale event retained a later value.");
+            Assert.That(restored.Color.HasValue, Is.False, "Seeking before the first color event retained a later value.");
+            Assert.That(restored.Dissolve.HasValue, Is.False, "Seeking before the first float event retained a later value.");
         }
 
         // ScrubbingInArbitraryOrderMatchesForwardPlayback constrains every sampled beat to the value obtained by a
@@ -56,22 +75,25 @@ namespace Tests.Editor
         [Test]
         public void ScrubbingInArbitraryOrderMatchesForwardPlayback()
         {
-            var forward = CreatePositionProperty();
-            var expected = new Dictionary<float, Vector3>();
-            foreach (var sampleTime in SampleTimes)
-            {
-                expected[sampleTime] = forward.GetLerpedValue(sampleTime);
-            }
+            // Two non-contiguous events cover interpolation, post-event holds, and selection of the right prior event.
+            AddEvent(PropertyNames.Position, TracksValueType.Vector3, 4f, 2f, "[[10,20,30,0],[20,30,40,1]]");
+            AddEvent(PropertyNames.Position, TracksValueType.Vector3, 8f, 2f, "[[50,60,70,0],[80,90,100,1]]");
 
-            var scrubbed = CreatePositionProperty();
+            var expected = new Dictionary<float, Vector3?>();
+            foreach (var sampleTime in SampleTimes)
+                expected[sampleTime] = AppliedPosition(sampleTime);
+
             var scrubOrder = new[] { 10f, 0f, 7.5f, 2f, 8f, 4f, 5f, 10f, 0f, 5f };
             foreach (var sampleTime in scrubOrder)
             {
-                var actual = scrubbed.GetLerpedValue(sampleTime);
-                Assert.That(
-                    Vector3.Distance(actual, expected[sampleTime]),
-                    Is.LessThan(0.0001f),
-                    $"Seeking to beat {sampleTime} depended on the previously evaluated beat.");
+                var actual = AppliedPosition(sampleTime);
+                Assert.That(actual.HasValue, Is.EqualTo(expected[sampleTime].HasValue),
+                    $"Seeking to beat {sampleTime} changed whether the property was set.");
+                if (actual.HasValue)
+                {
+                    Assert.That(Vector3.Distance(actual.Value, expected[sampleTime].Value), Is.LessThan(0.0001f),
+                        $"Seeking to beat {sampleTime} depended on the previously applied beat.");
+                }
             }
         }
 
@@ -85,29 +107,16 @@ namespace Tests.Editor
         [Test]
         public void RepeatsStopAtNextEventAndResumeWhenItIsRemoved()
         {
-            var repeating = new BaseCustomEvent { JsonTime = 0f };
-            var later = new BaseCustomEvent { JsonTime = 4f };
-            var property = CreateRepeatingFloatProperty(repeating, later);
+            AddEvent(PropertyNames.Dissolve, TracksValueType.Float, 0f, 1f, "[[5,0]]", 8);
+            var later = AddEvent(PropertyNames.Dissolve, TracksValueType.Float, 4f, 0f, "[[9,0]]");
 
-            Assert.That(
-                property.GetLerpedValue(3.5f),
-                Is.EqualTo(5f),
-                "The live repeat inside its own window must evaluate normally.");
-            Assert.That(
-                property.GetLerpedValue(4.5f),
-                Is.EqualTo(9f),
+            Assert.That(FloatAt(3.5f), Is.EqualTo(5f), "The live repeat inside its own window must evaluate normally.");
+            Assert.That(FloatAt(4.5f), Is.EqualTo(9f),
                 "The later event must kill the earlier event's repeats starting at its own beat.");
-            Assert.That(
-                property.GetLerpedValue(6.5f),
-                Is.EqualTo(9f),
-                "Repeats expanded past the later event must stay dead.");
+            Assert.That(FloatAt(6.5f), Is.EqualTo(9f), "Repeats expanded past the later event must stay dead.");
 
-            property.RemoveEvent(later);
-            property.Sort();
-            Assert.That(
-                property.GetLerpedValue(6.5f),
-                Is.EqualTo(5f),
-                "Removing the later event must let the earlier event's repeats resume.");
+            Assert.That(timeline.RemoveEvent(later), Is.True);
+            Assert.That(FloatAt(6.5f), Is.EqualTo(5f), "Removing the later event must let the earlier event's repeats resume.");
         }
 
         // A same-beat event fires after the earlier one in file order, so Heck stops the earlier
@@ -115,113 +124,39 @@ namespace Tests.Editor
         [Test]
         public void SameBeatLaterEventKillsEarlierRepeats()
         {
-            var repeating = new BaseCustomEvent { JsonTime = 0f };
-            var later = new BaseCustomEvent { JsonTime = 0f };
-            var property = CreateRepeatingFloatProperty(repeating, later, laterStart: 0f);
+            AddEvent(PropertyNames.Dissolve, TracksValueType.Float, 0f, 1f, "[[5,0]]", 8);
+            AddEvent(PropertyNames.Dissolve, TracksValueType.Float, 0f, 0f, "[[9,0]]");
 
-            Assert.That(
-                property.GetLerpedValue(2.5f),
-                Is.EqualTo(9f),
-                "A same-beat event authored after a repeating event must kill its repeats.");
+            Assert.That(FloatAt(2.5f), Is.EqualTo(9f), "A same-beat event authored after a repeating event must kill its repeats.");
         }
 
-        private static AnimateProperty<float> CreateRepeatingFloatProperty(
-            BaseCustomEvent repeating,
-            BaseCustomEvent later,
-            float laterStart = 4f)
-        {
-            var property = new AnimateProperty<float>(
-                new List<PointDefinition<float>>(),
-                _ => { },
-                -1f);
-            property.AddPointDef(
-                PointDataParsers.ParseFloat,
-                new IPointDefinition.UntypedParams
-                {
-                    Points = JSON.Parse("[[5,0]]"),
-                    Time = 0f,
-                    Duration = 1f,
-                    TimeBegin = 0f,
-                    TimeEnd = 1f,
-                    Repeat = 8
-                },
-                repeating);
-            property.AddPointDef(
-                PointDataParsers.ParseFloat,
-                new IPointDefinition.UntypedParams
-                {
-                    Points = JSON.Parse("[[9,0]]"),
-                    Time = laterStart,
-                    Duration = 0f,
-                    TimeBegin = laterStart,
-                    TimeEnd = laterStart
-                },
-                later);
-            property.Sort();
-            return property;
-        }
-
-        // Use two non-contiguous events so the arbitrary-order test covers interpolation, post-event holds, and
-        // selection of the correct prior event rather than only the before-first-event reset edge case.
-        private static AnimateProperty<Vector3> CreatePositionProperty()
-        {
-            var property = new AnimateProperty<Vector3>(
-                new List<PointDefinition<Vector3>>(),
-                _ => { },
-                new Vector3(1f, 2f, 3f));
-            AddEvent(property, PointDataParsers.ParseVector3, 4f, 2f, "[[10,20,30,0],[20,30,40,1]]");
-            AddEvent(property, PointDataParsers.ParseVector3, 8f, 2f, "[[50,60,70,0],[80,90,100,1]]");
-            property.Sort();
-            return property;
-        }
-
-        // Evaluating the later point first mirrors the reported scrub sequence; UpdateProperty exercises the same
-        // setter path used by TrackAnimator and ObjectAnimator before checking that beat zero restores the default.
-        private static void AssertReturnsDefaultBeforeFirstEvent<T>(
-            PointDefinition<T>.Parser parser,
-            T defaultValue,
-            string points,
-            Func<T, T, bool> equals,
-            string propertyName)
-            where T : struct
-        {
-            var actual = defaultValue;
-            var property = new AnimateProperty<T>(
-                new List<PointDefinition<T>>(),
-                value => actual = value,
-                defaultValue);
-            AddEvent(property, parser, 4f, 2f, points);
-            property.Sort();
-
-            property.UpdateProperty(5f);
-            Assert.That(equals(defaultValue, actual), Is.False, $"The {propertyName} fixture did not leave its default.");
-            property.UpdateProperty(0f);
-            Assert.That(
-                equals(defaultValue, actual),
-                Is.True,
-                $"Seeking before the first {propertyName} event retained a later animated value.");
-        }
-
-        // Construct production point definitions through the same JSON parser and timing fields used by AnimateTrack.
-        private static void AddEvent<T>(
-            AnimateProperty<T> property,
-            PointDefinition<T>.Parser parser,
-            float startTime,
+        private EventId AddEvent(
+            PropertyNames property,
+            TracksValueType type,
+            float start,
             float duration,
-            string points)
-            where T : struct
+            string points,
+            uint repeat = 0)
         {
-            property.AddPointDef(
-                parser,
-                new IPointDefinition.UntypedParams
-                {
-                    Points = JSON.Parse(points),
-                    Time = startTime,
-                    Duration = duration,
-                    TimeBegin = startTime,
-                    TimeEnd = startTime + duration
-                },
-                null);
+            using var definition = BasePointDefinition.Parse(points, type, context);
+            using var data = EventData.Create(duration, TracksEasing.EaseLinear, repeat, start,
+                EventTarget.ByProperty(TracksEventKind.AnimateTrack, property), definition, track);
+            return timeline.AddEvent(Bpm, data);
+        }
+
+        private Vector3? AppliedPosition(float beat)
+        {
+            timeline.Apply(beat, context, holder);
+            var position = holder.GetTrack(track).GetValues().Position;
+            return position.HasValue ? position.Value.ToUnity() : null;
+        }
+
+        private float FloatAt(float beat)
+        {
+            var value = timeline.ValueAt(beat, track,
+                EventTarget.ByProperty(TracksEventKind.AnimateTrack, PropertyNames.Dissolve), context);
+            if (value == null) throw new InvalidOperationException($"No dissolve event is active at beat {beat}.");
+            return value.Value.AsFloat();
         }
     }
 }
