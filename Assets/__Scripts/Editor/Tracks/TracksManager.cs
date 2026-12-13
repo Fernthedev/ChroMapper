@@ -258,6 +258,7 @@ public class TracksManager : MonoBehaviour
         animator.UpdateLoop = trackAnimationUpdates;
         animator.Atsc = atsc;
         animator.Track = track;
+        animator.EngineTrack = TracksEngine.GetTrack(name);
         animator.Track.vNjsProvider = vNjsProvider;
         animator.Track.enabled = true;
         atsc.OnTimeChangedEarly += animator.PushOnStoppedTimeChanged;
@@ -361,6 +362,7 @@ public class TracksManager : MonoBehaviour
         noodleObjectCallbacks = difficulty.CustomRequirements.Contains("Noodle Extensions");
         environmentAnimators.Clear();
         PathAnimations.Reset();
+        TracksEngine.ResetForMapLoad();
         // Reset shared smoothed-base state even when the incoming map has no named animation tracks.
         BaseProviderManager.ResetForMapLoad();
 
@@ -417,7 +419,8 @@ public class TracksManager : MonoBehaviour
 
     public void RefreshBpmTiming(float jsonTime)
     {
-        PathAnimations.RefreshBpmTiming();
+        // Event starts and durations are song-BPM beats, which a BPM edit moves.
+        TracksEngine.RefreshTiming();
         var changedSongTime = (float)BeatSaberSongContainer.Instance.Map.JsonTimeToSongBpmTime(jsonTime);
         foreach (var collection in objectContainerCollections)
         {
@@ -434,11 +437,6 @@ public class TracksManager : MonoBehaviour
 
         foreach (var track in animationTracks.Values)
         {
-            foreach (var property in track.AnimatedProperties.Values)
-            {
-                property.RefreshBpmTiming();
-            }
-
             track.InvalidateChildGeometryAnchors();
 
             track.PushOnStoppedTimeChanged();

@@ -71,6 +71,16 @@ namespace Beatmap
             beat = parameters.Time;
         }
 
+        internal AnimationLogContext(BaseCustomEvent source, string key, JSONNode points)
+        {
+            this.source = source;
+            property = key;
+            pointDefinition = points is JSONString named
+                ? named.Value
+                : null;
+            beat = source != null ? source.JsonTime : 0f;
+        }
+
         internal string Describe(int pointIndex = -1)
         {
             var propertyName = property?.StartsWith("track_", StringComparison.Ordinal) == true

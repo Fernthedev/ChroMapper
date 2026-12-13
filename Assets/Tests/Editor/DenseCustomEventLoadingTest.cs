@@ -56,7 +56,7 @@ namespace Tests.Editor
             var manager = Object.FindAnyObjectByType<TracksManager>();
             Assert.That(manager.TryGetAnimationTrack("dense-events", out var track), Is.True);
             var position = (AnimateProperty<Vector3>)track.AnimatedProperties["position"];
-            Assert.That(position.PointDefinitions.Count, Is.EqualTo(4000),
+            Assert.That(track.EngineTrack.Spans[(int)TracksRs.PropertyNames.Position].Count, Is.EqualTo(4000),
                 "Limiting visible nodes must not shorten track animation timelines.");
             Assert.That(position.GetLerpedValue(collection.MapObjects[3999].JsonTime).x, Is.EqualTo(3999f),
                 "Events outside the visible edit window must still contribute their animation values.");

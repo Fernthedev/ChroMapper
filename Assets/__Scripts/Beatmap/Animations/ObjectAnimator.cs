@@ -147,10 +147,6 @@ namespace Beatmap.Animations
         private List<NotePoseContributor> notePoseContributors;
         private Quaternion? notePathWorldRotation;
 
-        private static readonly PointDefinition<float>.Parser floatParser = PointDataParsers.ParseFloat;
-        private static readonly PointDefinition<Color>.Parser colorParser = PointDataParsers.ParseColor;
-        private static readonly PointDefinition<Vector3>.Parser vector3Parser = PointDataParsers.ParseVector3;
-        private static readonly PointDefinition<Quaternion>.Parser quaternionParser = PointDataParsers.ParseQuaternion;
 
         private static readonly int colorId = Shader.PropertyToID("_Color");
         private static readonly int cutoutId = Shader.PropertyToID("_Cutout");
@@ -498,7 +494,6 @@ namespace Beatmap.Animations
             var sliceColors = new List<AnimateProperty<Color>>();
             foreach (var prop in AnimatedProperties)
             {
-                prop.Value.CompletePreparedOrder();
                 if (IsNote)
                     NotePoseContributor.AddTo(ref notePoseContributors, prop.Value);
                 if (container is ChainContainer && IsColorProperty(prop.Key))
@@ -556,15 +551,12 @@ namespace Beatmap.Animations
                 PreparedIndex = 0,
                 PreparedLength = 1
             };
-            AddPointDef<Color>(null, Colors.Add, colorParser, parameters, Color.white);
+            AddPointDef<Color>(null, Colors.Add, parameters, Color.white);
             if (!AnimatedProperties.TryGetValue(key, out var property))
                 return;
 
-            var colorProperty = (AnimateProperty<Color>)property;
-            if (colorProperty.IsEmpty() || colorProperty.PointDefinitions[0].Points.Length == 0)
-                return;
-
-            obstacle.SetColor(colorProperty.PointDefinitions[0].Interpolate(0f));
+            if (((AnimateProperty<Color>)property).TryGetValueAt(0f, out var color))
+                obstacle.SetColor(color);
         }
 
         internal void RefreshColorBirthTime(BaseGrid obj)
@@ -1103,12 +1095,11 @@ namespace Beatmap.Animations
                 var parameters = definition.Parameters;
                 parameters.TimeBegin = 0f;
                 parameters.TimeEnd = 1f;
-                AddPointDef(parameters, definition.PropertyName, definition.Source);
+                AddPointDef(parameters, definition.PropertyName, definition);
             }
             var colors = new List<AnimateProperty<Color>>(AnimatedProperties.Count);
             foreach (var property in AnimatedProperties.Values)
             {
-                property.CompletePreparedOrder();
                 colors.Add((AnimateProperty<Color>)property);
             }
             materialPathColors = colors.ToArray();
@@ -1139,6 +1130,26 @@ namespace Beatmap.Animations
         private float timeEnd;
 
         public void UpdateAnimation() => UpdateAnimationState();
+
+        // Queue this frame's track path samples in the engine's batch, before UpdateAnimation reads them.
+        internal void RequestPathBatch()
+        {
+            var time = this.time ?? (Context.Atsc != null ? Context.Atsc.CurrentSongBpmTime : 0);
+            if (time != TracksEngine.FrameSongTime)
+                return;
+
+            foreach (var property in properties)
+            {
+                if (property is IBatchedPathProperty path && time >= path.StartTime)
+                    path.RequestFrame(time, time);
+            }
+
+            foreach (var path in materialPathColors)
+            {
+                if (path is IBatchedPathProperty batched)
+                    batched.RequestFrame(time, 0f);
+            }
+        }
 
         private void ApplyTrackTime(float? jsonTime)
         {
@@ -1199,9 +1210,8 @@ namespace Beatmap.Animations
 
             foreach (var path in materialPathColors)
             {
-                if (path.HasValueAt(time))
-                    Colors.Add(path.GetPathValue(time, 0f));
-
+                if (path.TryGetPathValue(time, 0f, out var color))
+                    Colors.Add(color);
             }
 
             if (AnimatedTrack)
@@ -1533,8 +1543,10 @@ namespace Beatmap.Animations
                 var color = globalColor;
                 foreach (var path in chainPathColors)
                 {
-                    if (path.HasValueAt(beat))
-                        color *= path.GetPathValue(beat, normalized);
+                    // TODO(tracks-rs): batch chain links. Each link samples the path at its own point time, one
+                    // native call each; they could join the frame's path batch.
+                    if (path.TryGetPathValue(beat, normalized, out var pathColor))
+                        color *= pathColor;
 
                 }
                 chain.SetNodeColor(i, color);
@@ -2414,11 +2426,8 @@ namespace Beatmap.Animations
             private static bool TrySample<T>(IAnimateProperty property, float time, out T value) where T : struct
             {
                 var typed = (AnimateProperty<T>)property;
-                if (time >= typed.StartTime && typed.HasValueAt(time))
-                {
-                    value = typed.GetLerpedValue(time);
-                    return true;
-                }
+                if (time >= typed.StartTime)
+                    return typed.TryGetValueAt(time, out value);
 
                 value = default;
                 return false;
@@ -2574,7 +2583,7 @@ namespace Beatmap.Animations
                     parameters.TimeEnd = 1f;
                 }
             }
-            AddPointDef(parameters, definition.PropertyName, definition.Source);
+            AddPointDef(parameters, definition.PropertyName, definition);
             if (definition.PropertyName is AnimationPropertyKeys.LegacyLocalRotationKey or AnimationPropertyKeys.LocalRotationKey
                 && AnimatedProperties.ContainsKey(parameters.Key))
             {
@@ -2589,24 +2598,23 @@ namespace Beatmap.Animations
                 : rotation;
         }
 
-        private void AddPointDef(IPointDefinition.UntypedParams p, string key, BaseCustomEvent source)
+        private void AddPointDef(IPointDefinition.UntypedParams p, string key, ObjectPathAnimationRegistry.Definition source)
         {
             switch (key)
             {
                 case AnimationPropertyKeys.LegacyDissolveKey:
                 case AnimationPropertyKeys.DissolveKey:
-                    AddPointDef(source, f => Opacity.Add(f), floatParser, p, 0);
+                    AddPointDef<float>(source, f => Opacity.Add(f), p, 0f);
                     break;
                 case AnimationPropertyKeys.LegacyDissolveArrowKey:
                 case AnimationPropertyKeys.DissolveArrowKey:
-                    AddPointDef(source, f => OpacityArrow.Add(f), floatParser, p, 0);
+                    AddPointDef<float>(source, f => OpacityArrow.Add(f), p, 0f);
                     break;
                 case AnimationPropertyKeys.LegacyLocalRotationKey:
                 case AnimationPropertyKeys.LocalRotationKey:
                     AddPointDef(
                         source,
                         q => LocalRotation.Add(q),
-                        quaternionParser,
                         p,
                         Quaternion.identity,
                         NotePoseChannel.LocalRotation);
@@ -2616,7 +2624,6 @@ namespace Beatmap.Animations
                     AddPointDef(
                         source,
                         IsNote ? AddNotePathWorldRotation : v => WorldRotation.Add(v),
-                        quaternionParser,
                         p,
                         Quaternion.identity,
                         NotePoseChannel.WorldRotation);
@@ -2626,7 +2633,6 @@ namespace Beatmap.Animations
                     AddPointDef(
                         source,
                         v => OffsetPosition.Add(v * BeatmapConstant.LaneSize),
-                        vector3Parser,
                         p,
                         Vector3.zero,
                         NotePoseChannel.Offset);
@@ -2636,7 +2642,6 @@ namespace Beatmap.Animations
                     AddPointDef(
                         source,
                         v => WorldPosition.Add(v * BeatmapConstant.LaneSize),
-                        vector3Parser,
                         p,
                         Vector3.zero,
                         NotePoseChannel.DefinitePosition);
@@ -2646,79 +2651,59 @@ namespace Beatmap.Animations
                     AddPointDef(
                         source,
                         v => Scale.Add(v),
-                        vector3Parser,
                         p,
                         Vector3.one);
                     break;
                 case AnimationPropertyKeys.LegacyColorKey:
                 case AnimationPropertyKeys.ColorKey:
-                    AddPointDef<Color>(source, (Color c) => Colors.Add(c), colorParser, p, Color.white, NotePoseChannel.Color);
+                    AddPointDef<Color>(source, (Color c) => Colors.Add(c), p, Color.white, NotePoseChannel.Color);
                     break;
                 case AnimationPropertyKeys.LegacyInteractableKey:
                 case AnimationPropertyKeys.InteractableKey:
-                    AddPointDef(source, f => Interactable.Add(f), floatParser, p, 1);
+                    AddPointDef<float>(source, f => Interactable.Add(f), p, 1f);
                     break;
             }
         }
 
+        // Bind one path property: a track's AssignPathAnimation path, or the object's own animation when the
+        // definition has no track.
         private void AddPointDef<T>(
-            BaseCustomEvent source,
+            ObjectPathAnimationRegistry.Definition source,
             Action<T> setter,
-            PointDefinition<T>.Parser parser,
             IPointDefinition.UntypedParams p,
             T @default,
             NotePoseChannel poseChannel = NotePoseChannel.None) where T : struct
         {
-            if (typeof(T) == typeof(Color) && (p.Points == null || p.Points.IsNull))
+            AnimateProperty<T> property;
+            if (source?.Track != null)
             {
-                if (source != null)
-                {
-                    var property = GetAnimateProperty(p.Key, setter, @default);
-                    property.PoseChannel = poseChannel;
-                    property.UsePathClock = true;
-                    property.AddNullDefinition(p.Time, source);
-                }
-                return;
+                property = new TrackPathProperty<T>(source.Track, source.Name, p.TimeBegin, p.TimeEnd, @default);
+                hasLivePosePaths |= source.Track.HasLivePosePath
+                    && (typeof(T) == typeof(Vector3) || typeof(T) == typeof(Quaternion));
             }
-            if (AnimateProperty<T>.SkipsMissingPointDefinition(p, source))
-                return;
-
-            try
+            else
             {
-                if (p.Overwrite)
+                PointDefinition<T> points;
+                try
                 {
-                    AnimatedProperties[p.Key] = new AnimateProperty<T>(
-                        new List<PointDefinition<T>>(),
-                        setter,
-                        @default
-                    );
+                    points = new PointDefinition<T>(null, p, null);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogError($"Could not load animation property. {new AnimationLogContext(p, null).Describe()}\n{e}");
+                    return;
                 }
 
-                var property = GetAnimateProperty(p.Key, setter, @default);
-                property.PoseChannel = poseChannel;
-                // A first AssignPathAnimation has no previous path to blend from, even with a duration.
-                property.UsePathClock = true;
-                property.AddPreparedPointDef(parser, p, source);
-                hasLivePosePaths |= property.PointDefinitions[^1].ReadsLivePose;
-            }
-            catch (Exception e)
-            {
-                Debug.LogError($"Could not load animation property. {new AnimationLogContext(p, source).Describe()}\n{e}");
-            }
-        }
+                if (points.PointCount == 0)
+                    return;
 
-        private AnimateProperty<T> GetAnimateProperty<T>(string key, Action<T> setter, T @default) where T : struct
-        {
-            if (!AnimatedProperties.ContainsKey(key))
-            {
-                AnimatedProperties[key] = new AnimateProperty<T>(
-                    new List<PointDefinition<T>>(),
-                    setter,
-                    @default
-                );
+                property = new ObjectPathProperty<T>(points, @default);
+                hasLivePosePaths |= points.ReadsLivePose;
             }
 
-            return AnimatedProperties[key] as AnimateProperty<T>;
+            property.Setter = setter;
+            property.PoseChannel = poseChannel;
+            AnimatedProperties[p.Key] = property;
         }
 
         private static float minWall = 0.06f;

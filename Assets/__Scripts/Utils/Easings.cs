@@ -386,7 +386,8 @@ public static class Easing
             : Named(canonicalName);
     }
 
-    // Heck enum ordinals differ from GLS save IDs and the ribbon's shader IDs.
+    // Heck enum ordinals differ from GLS save IDs and the ribbon's shader IDs. They are the numbering of the
+    // tracks-rs Easing enum, which follows Heck's Functions enum.
     public static string CanonicalHeckName(string name)
     {
         if (name == null || ByName.ContainsKey(name))
@@ -418,32 +419,26 @@ public static class Easing
             : name;
     }
 
+    /// <summary>
+    ///     Resolves a Heck easing, by name or ordinal, to the tracks-rs easing with the same number.
+    ///     Unknown easings resolve to linear and return false.
+    /// </summary>
+    public static bool TryGetHeckEasing(string name, out TracksRs.Easing easing) =>
+        TracksRs.Easings.TryParse(CanonicalHeckName(name), out easing);
+
     private static readonly string[] HeckFunctionNames = CreateHeckFunctionNames();
     private static readonly Dictionary<string, int> HeckFunctionOrdinals = CreateHeckFunctionOrdinals();
 
+    // Index i holds the name of tracks-rs Easing i ("EaseInQuad" is "easeInQuad").
     private static string[] CreateHeckFunctionNames()
     {
-        var nativeOrder = new[]
+        var values = (TracksRs.Easing[])Enum.GetValues(typeof(TracksRs.Easing));
+        var names = new string[values.Length];
+        foreach (var value in values)
         {
-            EaseType.Linear, EaseType.None,
-            EaseType.InQuadratic, EaseType.OutQuadratic, EaseType.InOutQuadratic,
-            EaseType.InCubic, EaseType.OutCubic, EaseType.InOutCubic,
-            EaseType.InQuartic, EaseType.OutQuartic, EaseType.InOutQuartic,
-            EaseType.InQuintic, EaseType.OutQuintic, EaseType.InOutQuintic,
-            EaseType.InSinusoidal, EaseType.OutSinusoidal, EaseType.InOutSinusoidal,
-            EaseType.InCircular, EaseType.OutCircular, EaseType.InOutCircular,
-            EaseType.InExponential, EaseType.OutExponential, EaseType.InOutExponential,
-            EaseType.InElastic, EaseType.OutElastic, EaseType.InOutElastic,
-            EaseType.InBack, EaseType.OutBack, EaseType.InOutBack,
-            EaseType.InBounce, EaseType.OutBounce, EaseType.InOutBounce
-        };
-        var functionNames = new Dictionary<Func<float, float>, string>();
-        foreach (var pair in ByName)
-            functionNames.Add(pair.Value, pair.Key);
-
-        var names = new string[nativeOrder.Length];
-        for (var index = 0; index < nativeOrder.Length; index++)
-            names[index] = functionNames[ByID[(int)nativeOrder[index]]];
+            var enumName = value.ToString();
+            names[(int)value] = char.ToLowerInvariant(enumName[0]) + enumName.Substring(1);
+        }
 
         return names;
     }

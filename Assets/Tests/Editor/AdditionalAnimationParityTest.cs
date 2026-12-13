@@ -97,15 +97,16 @@ namespace Tests.Editor
         [UnityTest]
         public IEnumerator MalformedPointValueCountIsLoggedAndSkipped()
         {
+            // tracks-rs rejects the whole property; the log names the event and property, then tracks-rs's reason.
             LogAssert.Expect(
                 LogType.Error,
-                "Point for [Color] must have 5 numbers (4 values plus a time); got 4 and it was skipped. "
-                    + "AnimateTrack at beat 0, track \"malformedTrack\". Property [color], point[0]");
+                new System.Text.RegularExpressions.Regex(
+                    "^Could not load animation property\\. AnimateTrack at beat 0, track \"malformedTrack\"\\. Property \\[color\\]"));
             yield return LoadMapWithEvents(MalformedColorEvent());
 
             var track = Object.FindAnyObjectByType<TracksManager>().GetAnimationTrack(MalformedTrackName);
             var propertyUsable = track.AnimatedProperties.TryGetValue("color", out var animateProperty)
-                && ((AnimateProperty<Color>)animateProperty).PointDefinitions.Any(definition => definition.Points.Length > 0);
+                && ((AnimateProperty<Color>)animateProperty).HasValueAt(0f);
             Assert.That(
                 propertyUsable,
                 Is.False,

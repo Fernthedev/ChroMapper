@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Generic;
 using Beatmap.Animations;
-using Beatmap.Base.Customs;
 using NUnit.Framework;
-using SimpleJSON;
+using TracksRs;
 using UnityEngine;
 
 namespace Tests.Editor
@@ -15,36 +14,42 @@ namespace Tests.Editor
         private static readonly float[] SampleTimes = { 0f, 2f, 4f, 5f, 7.5f, 8f, 10f };
 
         // ScrubbingBeforeFirstEventRestoresEveryPropertyDefault reproduces the stale-state leak for all values used by
-        // track/object animation: a later evaluation must not leave position, rotation, scale, color, or float state set.
+        // track/object animation: after a later evaluation, the property must report no value before its first event,
+        // so its consumers fall back to the default.
         [Test]
         public void ScrubbingBeforeFirstEventRestoresEveryPropertyDefault()
         {
             AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseVector3,
+                AnimationPropertyKeys.PositionKey,
+                PropertyNames.Position,
                 new Vector3(11f, 12f, 13f),
                 "[[20,30,40,0],[50,60,70,1]]",
                 (expected, actual) => Vector3.Distance(expected, actual) < 0.0001f,
                 "position");
             AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseQuaternion,
+                AnimationPropertyKeys.RotationKey,
+                PropertyNames.Rotation,
                 Quaternion.Euler(11f, 12f, 13f),
                 "[[20,30,40,0],[50,60,70,1]]",
                 (expected, actual) => Quaternion.Angle(expected, actual) < 0.001f,
                 "rotation");
             AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseVector3,
+                AnimationPropertyKeys.ScaleKey,
+                PropertyNames.Scale,
                 new Vector3(2f, 3f, 4f),
                 "[[5,6,7,0],[8,9,10,1]]",
                 (expected, actual) => Vector3.Distance(expected, actual) < 0.0001f,
                 "scale");
             AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseColor,
+                AnimationPropertyKeys.ColorKey,
+                PropertyNames.Color,
                 new Color(0.1f, 0.2f, 0.3f, 0.4f),
                 "[[0.5,0.6,0.7,0.8,0],[0.9,1,0.8,0.7,1]]",
                 (expected, actual) => Vector4.Distance(expected, actual) < 0.0001f,
                 "color");
             AssertReturnsDefaultBeforeFirstEvent(
-                PointDataParsers.ParseFloat,
+                AnimationPropertyKeys.DissolveKey,
+                PropertyNames.Dissolve,
                 0.25f,
                 "[[0.75,0],[1,1]]",
                 (expected, actual) => Mathf.Abs(expected - actual) < 0.0001f,
@@ -56,14 +61,16 @@ namespace Tests.Editor
         [Test]
         public void ScrubbingInArbitraryOrderMatchesForwardPlayback()
         {
-            var forward = CreatePositionProperty();
             var expected = new Dictionary<float, Vector3>();
-            foreach (var sampleTime in SampleTimes)
+            using (var forwardFixture = new EngineTimelineFixture())
             {
-                expected[sampleTime] = forward.GetLerpedValue(sampleTime);
+                var forward = CreatePositionProperty(forwardFixture);
+                foreach (var sampleTime in SampleTimes)
+                    expected[sampleTime] = forward.GetLerpedValue(sampleTime);
             }
 
-            var scrubbed = CreatePositionProperty();
+            using var fixture = new EngineTimelineFixture();
+            var scrubbed = CreatePositionProperty(fixture);
             var scrubOrder = new[] { 10f, 0f, 7.5f, 2f, 8f, 4f, 5f, 10f, 0f, 5f };
             foreach (var sampleTime in scrubOrder)
             {
@@ -78,16 +85,17 @@ namespace Tests.Editor
         // Regression source: "G1ll35 d3 R415", mapped by Salty (BeatSaver ID: 4b476).
         // The repeat events below are synthetic reductions of its color-strobe regression.
         // Heck's CoroutineEventManager stops the running coroutine when the next event on the same
-        // property starts, so an expanded repeat must not evaluate past the next event's start;
+        // property starts, so a repeat must not evaluate past the next event's start;
         // removing that later event must let the earlier event's repeats resume. The Salty b176
         // repeat=6969 strobe previously swallowed the b177 restore and b189 fade on the color
         // property, leaving notes black for the rest of the map.
         [Test]
         public void RepeatsStopAtNextEventAndResumeWhenItIsRemoved()
         {
-            var repeating = new BaseCustomEvent { JsonTime = 0f };
-            var later = new BaseCustomEvent { JsonTime = 4f };
-            var property = CreateRepeatingFloatProperty(repeating, later);
+            using var fixture = new EngineTimelineFixture();
+            fixture.AnimateTrack(AnimationPropertyKeys.DissolveKey, "[[5,0]]", 0f, 1f, 8);
+            var later = fixture.AnimateTrack(AnimationPropertyKeys.DissolveKey, "[[9,0]]", 4f);
+            var property = fixture.Value(PropertyNames.Dissolve, -1f);
 
             Assert.That(
                 property.GetLerpedValue(3.5f),
@@ -100,10 +108,9 @@ namespace Tests.Editor
             Assert.That(
                 property.GetLerpedValue(6.5f),
                 Is.EqualTo(9f),
-                "Repeats expanded past the later event must stay dead.");
+                "Repeats past the later event must stay dead.");
 
-            property.RemoveEvent(later);
-            property.Sort();
+            fixture.Remove(later);
             Assert.That(
                 property.GetLerpedValue(6.5f),
                 Is.EqualTo(5f),
@@ -115,9 +122,10 @@ namespace Tests.Editor
         [Test]
         public void SameBeatLaterEventKillsEarlierRepeats()
         {
-            var repeating = new BaseCustomEvent { JsonTime = 0f };
-            var later = new BaseCustomEvent { JsonTime = 0f };
-            var property = CreateRepeatingFloatProperty(repeating, later, laterStart: 0f);
+            using var fixture = new EngineTimelineFixture();
+            fixture.AnimateTrack(AnimationPropertyKeys.DissolveKey, "[[5,0]]", 0f, 1f, 8);
+            fixture.AnimateTrack(AnimationPropertyKeys.DissolveKey, "[[9,0]]", 0f);
+            var property = fixture.Value(PropertyNames.Dissolve, -1f);
 
             Assert.That(
                 property.GetLerpedValue(2.5f),
@@ -128,12 +136,9 @@ namespace Tests.Editor
         [Test]
         public void NullOnlyTimelineNeverStartsOrWritesTransforms()
         {
-            var property = new AnimateProperty<Color>(
-                new List<PointDefinition<Color>>(),
-                _ => { },
-                Color.white);
-            property.AddNullDefinition(4f, new BaseCustomEvent { JsonTime = 4f });
-            property.Sort();
+            using var fixture = new EngineTimelineFixture();
+            fixture.AnimateTrack(AnimationPropertyKeys.ColorKey, null, 4f);
+            var property = fixture.Value(PropertyNames.Color, Color.white);
 
             foreach (var time in new[] { 0f, 4f, 10f })
             {
@@ -146,103 +151,39 @@ namespace Tests.Editor
             }
         }
 
-        private static AnimateProperty<float> CreateRepeatingFloatProperty(
-            BaseCustomEvent repeating,
-            BaseCustomEvent later,
-            float laterStart = 4f)
-        {
-            var property = new AnimateProperty<float>(
-                new List<PointDefinition<float>>(),
-                _ => { },
-                -1f);
-            property.AddPointDef(
-                PointDataParsers.ParseFloat,
-                new IPointDefinition.UntypedParams
-                {
-                    Points = JSON.Parse("[[5,0]]"),
-                    Time = 0f,
-                    Duration = 1f,
-                    TimeBegin = 0f,
-                    TimeEnd = 1f,
-                    Repeat = 8
-                },
-                repeating);
-            property.AddPointDef(
-                PointDataParsers.ParseFloat,
-                new IPointDefinition.UntypedParams
-                {
-                    Points = JSON.Parse("[[9,0]]"),
-                    Time = laterStart,
-                    Duration = 0f,
-                    TimeBegin = laterStart,
-                    TimeEnd = laterStart
-                },
-                later);
-            property.Sort();
-            return property;
-        }
-
         // Use two non-contiguous events so the arbitrary-order test covers interpolation, post-event holds, and
         // selection of the correct prior event rather than only the before-first-event reset edge case.
-        private static AnimateProperty<Vector3> CreatePositionProperty()
+        private static AnimateProperty<Vector3> CreatePositionProperty(EngineTimelineFixture fixture)
         {
-            var property = new AnimateProperty<Vector3>(
-                new List<PointDefinition<Vector3>>(),
-                _ => { },
-                new Vector3(1f, 2f, 3f));
-            AddEvent(property, PointDataParsers.ParseVector3, 4f, 2f, "[[10,20,30,0],[20,30,40,1]]");
-            AddEvent(property, PointDataParsers.ParseVector3, 8f, 2f, "[[50,60,70,0],[80,90,100,1]]");
-            property.Sort();
-            return property;
+            fixture.AnimateTrack(AnimationPropertyKeys.PositionKey, "[[10,20,30,0],[20,30,40,1]]", 4f, 2f);
+            fixture.AnimateTrack(AnimationPropertyKeys.PositionKey, "[[50,60,70,0],[80,90,100,1]]", 8f, 2f);
+            return fixture.Value(PropertyNames.Position, new Vector3(1f, 2f, 3f));
         }
 
         // Evaluating the later point first mirrors the reported scrub sequence; UpdateProperty exercises the same
-        // setter path used by TrackAnimator and ObjectAnimator before checking that beat zero restores the default.
+        // setter path used by TrackAnimator before checking that beat zero has no animated value.
         private static void AssertReturnsDefaultBeforeFirstEvent<T>(
-            PointDefinition<T>.Parser parser,
+            string key,
+            PropertyNames name,
             T defaultValue,
             string points,
             Func<T, T, bool> equals,
             string propertyName)
             where T : struct
         {
+            using var fixture = new EngineTimelineFixture();
             var actual = defaultValue;
-            var property = new AnimateProperty<T>(
-                new List<PointDefinition<T>>(),
-                value => actual = value,
-                defaultValue);
-            AddEvent(property, parser, 4f, 2f, points);
-            property.Sort();
+            fixture.AnimateTrack(key, points, 4f, 2f);
+            var property = fixture.Value(name, defaultValue, value => actual = value);
 
             property.UpdateProperty(5f);
             Assert.That(equals(defaultValue, actual), Is.False, $"The {propertyName} fixture did not leave its default.");
-            property.UpdateProperty(0f);
+            Assert.That(property.HasValueAt(0f), Is.False,
+                $"Seeking before the first {propertyName} event retained a later animated value.");
             Assert.That(
-                equals(defaultValue, actual),
+                equals(defaultValue, property.GetLerpedValue(0f)),
                 Is.True,
                 $"Seeking before the first {propertyName} event retained a later animated value.");
-        }
-
-        // Construct production point definitions through the same JSON parser and timing fields used by AnimateTrack.
-        private static void AddEvent<T>(
-            AnimateProperty<T> property,
-            PointDefinition<T>.Parser parser,
-            float startTime,
-            float duration,
-            string points)
-            where T : struct
-        {
-            property.AddPointDef(
-                parser,
-                new IPointDefinition.UntypedParams
-                {
-                    Points = JSON.Parse(points),
-                    Time = startTime,
-                    Duration = duration,
-                    TimeBegin = startTime,
-                    TimeEnd = startTime + duration
-                },
-                null);
         }
     }
 }

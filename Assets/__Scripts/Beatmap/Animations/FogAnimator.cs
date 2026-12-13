@@ -52,13 +52,7 @@ namespace Beatmap.Animations
                         continue;
                 }
 
-                if (jprop.Value == null || jprop.Value.IsNull)
-                {
-                    GetProperty(jprop.Key).StopAt(ev);
-                    continue;
-                }
-
-                AddProperty(jprop.Key, jprop.Value, ev);
+                GetProperty(jprop.Key).Add(ev, jprop.Key, jprop.Value);
             }
 
             if (refresh) RefreshProperties();
@@ -81,12 +75,13 @@ namespace Beatmap.Animations
 
                 if (jprop.Value == null || jprop.Value.IsNull)
                 {
-                    animatedProperties.Remove(key);
+                    if (animatedProperties.Remove(key, out var removed))
+                        removed.Clear();
 
                     continue;
                 }
 
-                AddProperty(key, jprop.Value, ev);
+                GetProperty(key).Add(ev, jprop.Key, jprop.Value);
             }
 
             if (refresh) RefreshProperties();
@@ -119,27 +114,6 @@ namespace Beatmap.Animations
             RefreshEnabled();
         }
 
-        private void AddProperty(string key, JSONNode points, BaseCustomEvent ev)
-        {
-            var p = new IPointDefinition.UntypedParams
-            {
-                Key = key,
-                Points = points,
-                Easing = ev.DataEasing,
-                Time = ev.JsonTime,
-                Duration = ev.DataDuration ?? 0,
-                TimeBegin = ev.JsonTime,
-                TimeEnd = ev.JsonTime + (ev.DataDuration ?? 0),
-                Repeat = ev.DataRepeat ?? 0
-            };
-
-            // Skip missing point definitions before creating a property. Empty properties cannot be sorted.
-            if (AnimateProperty<float>.SkipsMissingPointDefinition(p, ev))
-                return;
-
-            GetProperty(key).AddPointDef(PointDataParsers.ParseFloat, p, ev);
-        }
-
         // Drop empty properties before RefreshProperties tries to sort them.
         public void RemoveEvent(BaseCustomEvent ev)
         {
@@ -170,7 +144,6 @@ namespace Beatmap.Animations
             properties.Clear();
             foreach (var pair in animatedProperties)
             {
-                pair.Value.Sort();
                 properties.Add(pair);
             }
 

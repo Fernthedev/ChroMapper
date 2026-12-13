@@ -143,16 +143,13 @@ namespace Tests.Editor
                 .ToList();
             Assert.That(sameTimeEvents.Count, Is.EqualTo(2), "The fixture's two beat-4 events must parse.");
 
-            // The animated property's definitions must keep authored file order after their stable sort.
-            Assert.That(property.PointDefinitions.Count, Is.EqualTo(2));
+            // The engine's timeline must keep authored file order for events at the same beat.
+            var spans = track.EngineTrack.Spans[(int)TracksRs.PropertyNames.Position];
+            Assert.That(spans.Count, Is.EqualTo(2));
             Assert.That(
-                ReferenceEquals(property.PointDefinitions[0].Source, sameTimeEvents[0]),
-                Is.True,
-                "The file-first beat-4 event must stay first after sorting; unstable ordering scrambles it.");
-            Assert.That(
-                ReferenceEquals(property.PointDefinitions[1].Source, sameTimeEvents[1]),
-                Is.True,
-                "The file-last beat-4 event must stay last after sorting.");
+                spans[0].Order,
+                Is.LessThan(spans[1].Order),
+                "The file-first beat-4 event must stay first; unstable ordering scrambles it.");
 
             AssertVector(
                 property.GetLerpedValue(4f),

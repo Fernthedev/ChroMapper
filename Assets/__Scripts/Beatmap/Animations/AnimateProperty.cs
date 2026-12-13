@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
+using TracksRs;
 using UnityEngine;
-
-using Beatmap.Base.Customs;
-using SimpleJSON;
 
 namespace Beatmap.Animations
 {
@@ -23,374 +21,65 @@ namespace Beatmap.Animations
         public bool IsEmpty();
         public bool UpdateProperty(float time);
         public bool ResetEvaluatedValue();
-        public void Sort();
-        public void CompletePreparedOrder();
-        public void RemoveEvent(BaseCustomEvent ev);
-        public void RefreshBpmTiming();
         public float GetTransformAnchorTime(float time);
         public bool TryGetInstantTransformWriteTime(float time, out float writeTime);
     }
 
-    public class AnimateProperty<T> : IAnimateProperty
+    // One animated property of a track or object, read from the tracks-rs engine (see TracksEngine), and the
+    // setter that applies its value. Subclasses decide where the value comes from and which clock `time` is on.
+    public abstract class AnimateProperty<T> : IAnimateProperty
         where T : struct
     {
-        public List<PointDefinition<T>> PointDefinitions;
         public Action<T> Setter;
         public T Default;
-
-        public float StartTime { get; private set; } = Mathf.Infinity;
-        private PointDefinition<T>[] evaluated = Array.Empty<PointDefinition<T>>();
-        private int count;
-        private float[] instantTransformWriteTimes = Array.Empty<float>();
-        private bool hasEvaluatedValue;
-        private T evaluatedValue;
-        private bool canReuseConstantValue;
-        private float constantValueStartTime;
-        private float constantValueEndTime;
-        private readonly List<(PointDefinition<T>.Parser Parser, IPointDefinition.UntypedParams Parameters,
-            BaseCustomEvent Source, int Order)> sourceDefinitions = new();
-        // Null clears the original request's contribution, including repeats that would otherwise occur later.
-        private readonly List<(float Time, BaseCustomEvent Source, int Order)> nullDefinitions = new();
-        private (float Time, int FileOrder, int Order, bool HasValue, BaseCustomEvent Source)[] presenceRequests =
-            Array.Empty<(float, int, int, bool, BaseCustomEvent)>();
-        private readonly HashSet<BaseCustomEvent> pathsAfterNull = new();
-        private int nextSourceOrder;
-        internal bool UsePathClock;
         internal NotePoseChannel PoseChannel;
 
-        internal void AddNullDefinition(float time, BaseCustomEvent source)
-        {
-            canReuseConstantValue = false;
-            nullDefinitions.Add((time, source, nextSourceOrder++));
-        }
+        private bool hasEvaluatedValue;
+        private T evaluatedValue;
 
-        internal bool HasValueAt(float time)
-        {
-            if (nullDefinitions.Count == 0)
-                return time >= StartTime;
+        public abstract float StartTime { get; }
 
-            var index = presenceRequests.AsSpan().UpperBoundBy(time, static request => request.Time) - 1;
-            return index >= 0 && presenceRequests[index].HasValue;
-        }
+        public virtual bool IsEmpty() => false;
 
-        private void SortPresenceRequests()
-        {
-            pathsAfterNull.Clear();
-            if (nullDefinitions.Count == 0)
-            {
-                presenceRequests = Array.Empty<(float, int, int, bool, BaseCustomEvent)>();
-                return;
-            }
-            var requests = new List<(float Time, int FileOrder, int Order, bool HasValue, BaseCustomEvent Source)>(
-                sourceDefinitions.Count + nullDefinitions.Count);
-            foreach (var definition in sourceDefinitions)
-                requests.Add(
-                    (definition.Parameters.Time, definition.Source.FileOrder,
-                    definition.Order, true, definition.Source));
+        // Value at `time`. False when no animation is active then (before the first event, or after a null request).
+        public abstract bool TryGetValueAt(float time, out T value);
 
-            foreach (var definition in nullDefinitions)
-                requests.Add((definition.Time, definition.Source.FileOrder, definition.Order, false, definition.Source));
+        // Selects the event at `time` but samples it at `sampleTime`, for samples that lag the event clock.
+        internal virtual bool TryGetValueAt(float time, float sampleTime, out T value) =>
+            TryGetValueAt(sampleTime, out value);
 
-            requests.Sort(
-                static (left, right) =>
-                {
-                    var chronology = Beatmap.Comparers.EventOrderComparer.CompareKeys(
-                        left.Time,
-                        left.FileOrder,
-                        right.Time,
-                        right.FileOrder);
-                    return chronology != 0
-                        ? chronology
-                        : left.Order.CompareTo(right.Order);
-                });
-            presenceRequests = requests.ToArray();
-            // A null-only timeline never has a value, so consumers that index definitions must see it as unstarted.
-            if (count > 0)
-                StartTime = Mathf.Min(StartTime, presenceRequests[0].Time);
+        // Path properties: the event active at `time`, sampled at `pathTime` (same clock as `time`).
+        internal virtual bool TryGetPathValue(float time, float pathTime, out T value) =>
+            TryGetValueAt(time, pathTime, out value);
 
-            for (var i = 1; i < presenceRequests.Length; i++)
-            {
-                if (presenceRequests[i].HasValue && !presenceRequests[i - 1].HasValue)
-                    pathsAfterNull.Add(presenceRequests[i].Source);
+        public T GetPathValue(float time, float pathTime) =>
+            TryGetPathValue(time, pathTime, out var value) ? value : Default;
 
-            }
-        }
+        // The value UpdateProperty applies: batched where the engine has a batch for it.
+        protected virtual bool TryGetFrameValue(float time, out T value) => TryGetValueAt(time, out value);
 
-        public AnimateProperty(List<PointDefinition<T>> points, Action<T> setter, T _default)
-        {
-            PointDefinitions = points;
-            Setter = setter;
-            Default = _default;
-            count = 0;
-        }
+        public bool HasValueAt(float time) => TryGetValueAt(time, out _);
 
-        public bool IsEmpty()
-        {
-            return PointDefinitions.Count == 0 && nullDefinitions.Count == 0;
-        }
+        public T GetLerpedValue(float time) => TryGetValueAt(time, out var value) ? value : Default;
 
-        public static bool SkipsMissingPointDefinition(
-            IPointDefinition.UntypedParams p,
-            BaseCustomEvent source = null)
-        {
-            if (p.Points is not JSONString named)
-                return false;
+        internal T GetLerpedValue(float time, float sampleTime) =>
+            TryGetValueAt(time, sampleTime, out var value) ? value : Default;
 
-            if (BeatSaberSongContainer.Instance.Map.PointDefinitions.ContainsKey(named.Value))
-                return false;
+        public virtual float GetTransformAnchorTime(float time) => time;
 
-            Debug.LogError($"Could not find point definition [{named.Value}]. {new AnimationLogContext(p, source).Describe()}");
-            return true;
-        }
-
-        public void AddPointDef(PointDefinition<T>.Parser parser, IPointDefinition.UntypedParams p, BaseCustomEvent source)
-        {
-            canReuseConstantValue = false;
-            sourceDefinitions.Add((parser, p, source, nextSourceOrder++));
-            AddPointDefinitions(parser, p, source);
-        }
-
-        // Prepared indices belong to a shared source timeline. Each animator still owns its parsed points.
-        public void AddPreparedPointDef(PointDefinition<T>.Parser parser, IPointDefinition.UntypedParams p,
-            BaseCustomEvent source)
-        {
-            sourceDefinitions.Add((parser, p, source, nextSourceOrder++));
-            var definition = new PointDefinition<T>(parser, p, source);
-            PointDefinitions.Add(definition);
-            if (p.PreparedIndex < 0)
-                return;
-            if (evaluated.Length == 0)
-                evaluated = new PointDefinition<T>[p.PreparedLength];
-            evaluated[p.PreparedIndex] = definition;
-        }
-
-        public void CompletePreparedOrder()
-        {
-            canReuseConstantValue = false;
-            count = 0;
-            // Missing point references are skipped while binding. Compact their unused slots without sorting.
-            for (var i = 0; i < evaluated.Length; i++)
-            {
-                if (evaluated[i] != null)
-                    evaluated[count++] = evaluated[i];
-            }
-
-            StartTime = count > 0
-                ? evaluated[0].StartTime
-                : float.PositiveInfinity;
-            PrepareTransformWriteTimes();
-            SortPresenceRequests();
-        }
-
-        private void PrepareTransformWriteTimes()
-        {
-            instantTransformWriteTimes = new float[count];
-            for (var i = 0; i < count; i++)
-            {
-                var definition = evaluated[i];
-                instantTransformWriteTimes[i] = definition.StartTime;
-                if (i > 0 && (definition.IsConstant || definition.Duration == 0f)
-                    && (evaluated[i - 1].IsConstant || evaluated[i - 1].Duration == 0f)
-                    && !definition.HasBaseProvider && !evaluated[i - 1].HasBaseProvider
-                    && EqualityComparer<T>.Default.Equals(
-                        definition.Interpolate(definition.StartTime + definition.Duration),
-                        evaluated[i - 1].Interpolate(evaluated[i - 1].StartTime + evaluated[i - 1].Duration)))
-                {
-                    // Native SetPropertyValue skips an identical value even when the prior instant request had several points.
-                    instantTransformWriteTimes[i] = instantTransformWriteTimes[i - 1];
-                }
-            }
-        }
-
-        private void AddPointDefinitions(PointDefinition<T>.Parser parser, IPointDefinition.UntypedParams p,
-            BaseCustomEvent source)
-        {
-            // Repeats past song end cannot be played. Cap them here to avoid allocating unused definitions.
-            var repeat = p.Repeat;
-            if (p.Duration <= 0)
-            {
-                // Events without a duration apply once.
-                repeat = 0;
-            }
-            else if (TryGetSongEndJsonTime(out var songEnd))
-            {
-                var reachable = (songEnd - p.TimeBegin) / p.Duration;
-                if (reachable < repeat)
-                {
-                    repeat = Mathf.Max((int)reachable, 0);
-                }
-            }
-
-            for (var i = 0; i <= repeat; ++i)
-            {
-                var pp = p;
-                pp.TimeBegin = p.TimeBegin + (i * p.Duration);
-                pp.TimeEnd = p.TimeEnd + (i * p.Duration);
-                if (i > 0)
-                {
-                    pp.Time = pp.TimeBegin;
-                }
-
-                PointDefinitions.Add(new PointDefinition<T>(parser, pp, source));
-            }
-        }
-
-        private static bool TryGetSongEndJsonTime(out float jsonTime)
-        {
-            jsonTime = 0f;
-            var songContainer = BeatSaberSongContainer.Instance;
-            if (songContainer == null
-                || songContainer.LoadedSong == null
-                || songContainer.Info == null
-                || songContainer.Map == null)
-            {
-                return false;
-            }
-
-            var songBpmTime = songContainer.LoadedSong.length * (songContainer.Info.BeatsPerMinute / 60f);
-            jsonTime = songContainer.Map.SongBpmTimeToJsonTime(songBpmTime) ?? songBpmTime;
-            return true;
-        }
-
-        public T GetLerpedValue(float time) => Evaluate(time, time, !UsePathClock, out _);
-
-        internal T GetLerpedValue(float time, float sampleTime) => Evaluate(time, sampleTime, !UsePathClock, out _);
-
-        // Material paths select the current event but always interpolate its points at normalized time zero.
-        public T GetPathValue(float time, float pathTime) => Evaluate(time, pathTime, false, out _);
-
-        private T Evaluate(float time, float pointTime, bool durationClock, out int current)
-        {
-            GetIndexes(time, out current, out _);
-
-            if (evaluated[current].StartTime > time)
-                return Default;
-
-
-            var cpd = evaluated[current];
-
-            // AnimateTrack starts immediately, then subsequent coroutine writes arrive at end-of-frame.
-            if (durationClock)
-                pointTime = Mathf.Max(cpd.StartTime, pointTime);
-
-            // A first path, or one assigned after null, has no previous native interpolation base.
-            if (!durationClock && (current == 0 || pathsAfterNull.Contains(cpd.Source)))
-                return cpd.Interpolate(pointTime);
-
-
-            // AnimateTrack replaces the previous definition at its start, including constant points with a nonzero duration.
-            if (durationClock && pointTime < (cpd.StartTime + cpd.Duration))
-            {
-                var elapsedTime = pointTime - cpd.StartTime;
-                float normalizedTime = cpd.Easing(Mathf.Min(elapsedTime / cpd.Duration, 1));
-                float learpedTime = cpd.StartTime + (normalizedTime * cpd.Duration);
-                return cpd.Interpolate(learpedTime);
-            }
-
-            if (time > (cpd.StartTime + cpd.Transition) || (!durationClock && cpd.Transition == 0f))
-                return cpd.Interpolate(pointTime);
-
-            else
-            {
-                var elapsedTime = time - cpd.StartTime;
-                // Blend from the previous definition, or Default for the first event.
-                // AnimateTrack has no Transition, so use Duration when a previous definition exists.
-                // Zero-duration events switch immediately.
-                var transitionDuration = current == 0
-                    ? cpd.Transition
-                    : (cpd.Transition > 0 ? cpd.Transition : cpd.Duration);
-                float normalizedTime = cpd.Easing(Mathf.Min(elapsedTime / transitionDuration, 1));
-                return PointDefinitionInterpolation.Lerp<T>(
-                    current == 0
-                    ? null
-                    : evaluated[current - 1],
-                    evaluated[current],
-                    normalizedTime,
-                    pointTime,
-                    Default);
-            }
-        }
-
-        // A completed world-position animation stays in the parent's frame at its final write.
-        // Sampling the previous representable beat keeps a parent cut at that endpoint after the write.
-        public float GetTransformAnchorTime(float time)
-        {
-            GetIndexes(time, out var current, out _);
-            // Native single-point requests write once, regardless of duration. Identical repeats do not write again.
-            if (evaluated[current].IsConstant)
-                return instantTransformWriteTimes[current];
-
-            var end = evaluated[current].StartTime + evaluated[current].Duration;
-            if (time < end)
-            {
-                return time;
-            }
-
-            if (evaluated[current].Duration == 0f)
-            {
-                return instantTransformWriteTimes[current];
-            }
-
-            return GetPreviousTime(end);
-        }
-
-        public bool TryGetInstantTransformWriteTime(float time, out float writeTime)
+        public virtual bool TryGetInstantTransformWriteTime(float time, out float writeTime)
         {
             writeTime = 0f;
-            if (!HasValueAt(time))
-            {
-                return false;
-            }
-            GetIndexes(time, out var current, out _);
-            var definition = evaluated[current];
-            if (definition.Duration != 0f)
-            {
-                return false;
-            }
-            writeTime = instantTransformWriteTimes[current];
-            return true;
-        }
-
-        internal static float GetPreviousTime(float time)
-        {
-            if (time == 0f)
-            {
-                return -float.Epsilon;
-            }
-
-            var bits = BitConverter.SingleToInt32Bits(time);
-            return BitConverter.Int32BitsToSingle(time > 0f ? bits - 1 : bits + 1);
+            return false;
         }
 
         public bool UpdateProperty(float time)
         {
-            if (nullDefinitions.Count > 0 && !HasValueAt(time))
+            if (!TryGetFrameValue(time, out var value))
                 return ResetEvaluatedValue();
 
-            T value;
-            if (canReuseConstantValue && hasEvaluatedValue
-                && time > constantValueStartTime && time < constantValueEndTime)
-            {
-                value = evaluatedValue;
-            }
-            else
-            {
-                value = Evaluate(time, time, !UsePathClock, out var current);
-                var definition = evaluated[current];
-                var settledTime = definition.IsConstant
-                    ? definition.StartTime + definition.Transition
-                    : definition.SettledTime;
-                // A literal single-point AnimateTrack value stays unchanged until the next request.
-                // Path transitions and live base providers must continue sampling.
-                canReuseConstantValue = !UsePathClock && !definition.HasBaseProvider
-                    && time > settledTime;
-                constantValueStartTime = settledTime;
-                constantValueEndTime = current + 1 < count
-                    ? evaluated[current + 1].StartTime
-                    : float.PositiveInfinity;
-            }
             var changed = !hasEvaluatedValue || !EqualityComparer<T>.Default.Equals(evaluatedValue, value);
-            Setter(value);
+            Setter?.Invoke(value);
             evaluatedValue = value;
             hasEvaluatedValue = true;
             return changed;
@@ -409,79 +98,205 @@ namespace Beatmap.Animations
             return changed;
         }
 
-        public void Sort()
+        internal static float GetPreviousTime(float time)
         {
-            canReuseConstantValue = false;
-            // Definitions starting at the same beat must keep their insertion order.
-            var indexed = new (PointDefinition<T> definition, int originalIndex)[PointDefinitions.Count];
-            for (var i = 0; i < indexed.Length; i++)
+            if (time == 0f)
             {
-                indexed[i] = (PointDefinitions[i], i);
+                return -float.Epsilon;
             }
 
-            Array.Sort(indexed, (a, b) =>
-            {
-                var byStartTime = a.definition.StartTime.CompareTo(b.definition.StartTime);
-                return byStartTime != 0 ? byStartTime : a.originalIndex.CompareTo(b.originalIndex);
-            });
-            for (var i = 0; i < indexed.Length; i++)
-            {
-                PointDefinitions[i] = indexed[i].definition;
-            }
+            var bits = BitConverter.SingleToInt32Bits(time);
+            return BitConverter.Int32BitsToSingle(time > 0f ? bits - 1 : bits + 1);
+        }
+    }
 
-            evaluated = AnimationDefinitionOrdering.FilterRepeatedSources(
-                PointDefinitions,
-                static definition => definition.StartTime,
-                static definition => definition.Source);
-            count = evaluated.Length;
-            StartTime = count > 0
-                ? evaluated[0].StartTime
-                : float.PositiveInfinity;
-            PrepareTransformWriteTimes();
-            SortPresenceRequests();
+    // A property whose per-frame sample can join the engine's path batch.
+    internal interface IBatchedPathProperty
+    {
+        float StartTime { get; }
+        void RequestFrame(float time, float pathTime);
+    }
+
+    // An AnimateTrack property of a track. `time` is a JSON beat; the engine evaluates on song-BPM beats.
+    internal sealed class TrackValueProperty<T> : AnimateProperty<T>
+        where T : struct
+    {
+        internal readonly EngineTrack Track;
+        internal readonly PropertyNames Name;
+
+        internal TrackValueProperty(EngineTrack track, PropertyNames name, T @default)
+        {
+            Track = track;
+            Name = name;
+            Default = @default;
         }
 
-        public void RemoveEvent(BaseCustomEvent ev)
+        private List<TracksEngine.ValueSpan> Spans => Track.Spans[(int)Name];
+
+        public override float StartTime => Spans is { Count: > 0 } spans ? spans[0].JsonStart : float.PositiveInfinity;
+
+        public override bool IsEmpty() => !Track.HasValueEvents(Name);
+
+        public override bool TryGetValueAt(float time, out T value) =>
+            TracksEngine.TryGetValue(Track, Name, time, out value);
+
+        // TODO(tracks-rs): sample one event at another time. The timeline picks the event and its progress from one
+        // song time, so a lagged sample uses whichever event is active at the lagged time.
+        internal override bool TryGetValueAt(float time, float sampleTime, out T value) =>
+            TracksEngine.TryGetValue(Track, Name, sampleTime, out value);
+
+        // A completed world-position animation stays in the parent's frame at its final write. Sampling the previous
+        // representable beat keeps a parent cut at that endpoint after the write.
+        public override float GetTransformAnchorTime(float time)
         {
-            canReuseConstantValue = false;
-            sourceDefinitions.RemoveAll(definition => definition.Source == ev);
-            nullDefinitions.RemoveAll(definition => definition.Source == ev);
-            PointDefinitions.RemoveAll((pd) => pd.Source == ev);
+            var spans = Spans;
+            if (spans is not { Count: > 0 })
+                return time;
+
+            var songTime = TracksEngine.ToSongTime(time);
+            var current = GetCurrent(spans, songTime);
+            var span = spans[current];
+            // Native single-point requests write once, regardless of duration. Identical repeats do not write again.
+            if (span.Constant)
+                return GetInstantWriteTime(spans, current);
+
+            var occurrence = 0;
+            if (span.Duration > 0f && songTime > span.Start)
+                occurrence = Mathf.Clamp(Mathf.FloorToInt((songTime - span.Start) / span.Duration), 0, span.Repeat);
+
+            var end = span.Start + ((occurrence + 1) * span.Duration);
+            if (songTime < end)
+                return time;
+
+            if (span.Duration == 0f)
+                return GetInstantWriteTime(spans, current);
+
+            return GetPreviousTime(TracksEngine.ToJsonTime(end));
         }
 
-        public void RefreshBpmTiming()
+        public override bool TryGetInstantTransformWriteTime(float time, out float writeTime)
         {
-            var hasRepeats = false;
-            foreach (var definition in sourceDefinitions)
-            {
-                if (definition.Parameters.Repeat > 0 && definition.Parameters.Duration > 0)
-                {
-                    hasRepeats = true;
-                    break;
-                }
-            }
+            writeTime = 0f;
+            var spans = Spans;
+            if (spans is not { Count: > 0 } || !HasValueAt(time))
+                return false;
 
-            if (!hasRepeats)
-            {
-                return;
-            }
+            var current = GetCurrent(spans, TracksEngine.ToSongTime(time));
+            if (spans[current].Duration != 0f)
+                return false;
 
-            // A BPM edit changes the song-end beat, so repeats clipped during loading may become reachable.
-            PointDefinitions.Clear();
-            foreach (var definition in sourceDefinitions)
-            {
-                AddPointDefinitions(definition.Parser, definition.Parameters, definition.Source);
-            }
-
-            Sort();
-            ResetEvaluatedValue();
+            writeTime = GetInstantWriteTime(spans, current);
+            return true;
         }
 
-        private void GetIndexes(float time, out int prev, out int next)
+        private static int GetCurrent(List<TracksEngine.ValueSpan> spans, float songTime)
         {
-            next = Mathf.Clamp(evaluated.AsSpan(0, count).UpperBoundBy(time, static point => point.StartTime),
-                Mathf.Min(1, count), count);
-            prev = Mathf.Max(0, next - 1);
+            var current = 0;
+            for (var i = 0; i < spans.Count && spans[i].Start <= songTime; i++)
+                current = i;
+            return current;
         }
+
+        // Native SetPropertyValue skips an identical value, so a run of identical instant writes keeps the first.
+        private static float GetInstantWriteTime(List<TracksEngine.ValueSpan> spans, int current)
+        {
+            while (current > 0 && spans[current].InstantKey != null
+                && spans[current].InstantKey == spans[current - 1].InstantKey)
+            {
+                current--;
+            }
+
+            return spans[current].JsonStart;
+        }
+    }
+
+    // A track's AssignPathAnimation property, as seen by one object. `time` is a song-BPM beat; the path's point time
+    // is the object's progress through [timeBegin, timeEnd].
+    internal sealed class TrackPathProperty<T> : AnimateProperty<T>, IBatchedPathProperty
+        where T : struct
+    {
+        internal readonly EngineTrack Track;
+        internal readonly PropertyNames Name;
+        private readonly float timeBegin;
+        private readonly float timeEnd;
+        private int batchId = -1;
+        private int batchSlot;
+        private float batchTime;
+        private float batchPathTime;
+
+        internal TrackPathProperty(EngineTrack track, PropertyNames name, float timeBegin, float timeEnd, T @default)
+        {
+            Track = track;
+            Name = name;
+            this.timeBegin = timeBegin;
+            this.timeEnd = timeEnd;
+            Default = @default;
+        }
+
+        public override float StartTime => Track.PathStarts[(int)Name];
+
+        public override bool IsEmpty() => !Track.HasPathEvents(Name);
+
+        public override bool TryGetValueAt(float time, out T value) => TryGetValueAt(time, time, out value);
+
+        internal override bool TryGetValueAt(float time, float sampleTime, out T value) =>
+            TracksEngine.TryGetPath(Track, Name, time, ToPointTime(sampleTime), out value);
+
+        // Queue this frame's sample in the engine's path batch. UpdateProperty then reads it.
+        public void RequestFrame(float time, float pathTime)
+        {
+            batchId = TracksEngine.NextPathBatchId;
+            batchSlot = TracksEngine.RequestPath(Track, ToPointTime(pathTime));
+            batchTime = time;
+            batchPathTime = pathTime;
+        }
+
+        internal override bool TryGetPathValue(float time, float pathTime, out T value)
+        {
+            if (batchPathTime == pathTime && TracksEngine.IsPathBatchCurrent(batchId, time) && batchTime == time)
+                return TracksEngine.TryReadPath(batchId, batchSlot, Name, time, out value);
+
+            return TryGetValueAt(time, pathTime, out value);
+        }
+
+        protected override bool TryGetFrameValue(float time, out T value) => TryGetPathValue(time, time, out value);
+
+        private float ToPointTime(float time)
+        {
+            var span = timeEnd - timeBegin;
+            if (span != 0f)
+                return (time - timeBegin) / span;
+
+            // Every point sits at timeBegin: before it the first point holds, from it the last.
+            return time >= timeBegin ? float.MaxValue : float.MinValue;
+        }
+    }
+
+    // An object's own `animation` property. It has no events: it always samples its points over the object's lifetime.
+    internal sealed class ObjectPathProperty<T> : AnimateProperty<T>
+        where T : struct
+    {
+        private readonly PointDefinition<T> points;
+
+        internal ObjectPathProperty(PointDefinition<T> points, T @default)
+        {
+            this.points = points;
+            Default = @default;
+        }
+
+        public override float StartTime => points.StartTime;
+
+        public override bool IsEmpty() => points.PointCount == 0;
+
+        internal bool ReadsLivePose => points.ReadsLivePose;
+
+        public override bool TryGetValueAt(float time, out T value)
+        {
+            value = points.Interpolate(time);
+            return points.PointCount > 0;
+        }
+
+        internal override bool TryGetValueAt(float time, float sampleTime, out T value) =>
+            TryGetValueAt(sampleTime, out value);
     }
 }

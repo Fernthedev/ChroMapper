@@ -17,7 +17,8 @@
     "Input",
     "Intersections",
     "EnvironmentInfo",
-    "Nobi.UiRoundedCorners"
+    "Nobi.UiRoundedCorners",
+    "TracksRs.Unity"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],
@@ -25,7 +26,8 @@
   "overrideReferences": true,
   "precompiledReferences": [
     "nunit.framework.dll",
-    "0Harmony.dll"
+    "0Harmony.dll",
+    "TracksRs.dll"
   ],
   "autoReferenced": false,
   "defineConstraints": [

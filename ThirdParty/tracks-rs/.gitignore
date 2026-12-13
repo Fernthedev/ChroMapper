@@ -1,0 +1,5 @@
+target/
+
+# ChroMapper's root .gitignore drops *.meta because Unity generates them under
+# Assets/. The Unity package here needs its .meta files committed.
+!*.meta

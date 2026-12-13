@@ -41,28 +41,7 @@ namespace Beatmap.Animations
                         continue;
                 }
 
-                if (jprop.Value == null || jprop.Value.IsNull)
-                {
-                    GetProperty(jprop.Key).StopAt(ev);
-                    continue;
-                }
-
-                var p = new IPointDefinition.UntypedParams
-                {
-                    Key = jprop.Key,
-                    Points = jprop.Value,
-                    Easing = ev.DataEasing,
-                    Time = ev.JsonTime,
-                    Duration = ev.DataDuration ?? 0,
-                    TimeBegin = ev.JsonTime,
-                    TimeEnd = ev.JsonTime + (ev.DataDuration ?? 0),
-                    Repeat = ev.DataRepeat ?? 0
-                };
-
-                if (AnimateProperty<float>.SkipsMissingPointDefinition(p, ev))
-                    continue;
-
-                GetProperty(jprop.Key).AddPointDef(PointDataParsers.ParseFloat, p, ev);
+                GetProperty(jprop.Key).Add(ev, jprop.Key, jprop.Value);
             }
 
             if (refresh) RefreshProperties();
@@ -103,7 +82,6 @@ namespace Beatmap.Animations
             properties.Clear();
             foreach (var pair in animatedProperties)
             {
-                pair.Value.Sort();
                 properties.Add(pair);
             }
 

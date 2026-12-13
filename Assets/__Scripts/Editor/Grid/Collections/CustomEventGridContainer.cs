@@ -80,6 +80,7 @@ public class CustomEventGridContainer : BeatmapObjectContainerCollection<BaseCus
     public void LoadAll()
     {
         tracksManager.PathAnimations.Reset();
+        TracksEngine.ResetForMapLoad();
         EventsByTrack = new Dictionary<string, List<BaseCustomEvent>>();
         parentAssignments.Clear();
         parentAssignmentTimeline.Clear();

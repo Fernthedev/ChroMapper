@@ -19,6 +19,55 @@ This GitHub repository comes with the assets and scripts you need to easily open
   * It is recommended to always build with Mono; building with IL2CPP will cause issues in areas that utilize [Harmony](https://github.com/pardeike/Harmony) patches, including post processing and input.
 * Most errors, including "Missing Project ID" and "Discord RPC error", can be ignored.
 
+## Building the tracks-rs native library
+
+Noodle and Chroma animation runs on [tracks-rs](https://github.com/bsq-ports/tracks-rs), a native Rust library. `ThirdParty/tracks-rs` holds a small crate that links tracks-rs at a pinned commit, plus the Unity package (`ThirdParty/tracks-rs/unity`) that Unity loads. See `ThirdParty/tracks-rs/README.md`.
+
+The repository ships prebuilt libraries for **Linux x64**, **Windows x64** and **Android**. **macOS** has no prebuilt library: build it yourself before opening the project on a Mac, or animation code throws `DllNotFoundException`. Rebuild on Windows or Linux only if you change the pinned tracks-rs commit.
+
+Close the Unity Editor before rebuilding. The Editor keeps the loaded library open, and on Windows the copy fails while it's locked.
+
+### Prerequisites (all platforms)
+* [Rust](https://rustup.rs/) through `rustup`. The stable toolchain is selected by `rust-toolchain.toml`.
+* Git and internet access: Cargo downloads tracks-rs from GitHub, plus the crates it uses.
+
+### macOS (Apple Silicon or Intel)
+1. Install the Xcode command line tools: `xcode-select --install`.
+2. Build a universal (arm64 + x86_64) `libtracks_rs.dylib`, which also writes its Unity `.meta`:
+   ```bash
+   cd ThirdParty/tracks-rs
+   ./build-native.sh macos
+   ```
+   The script adds the `aarch64-apple-darwin` and `x86_64-apple-darwin` Rust targets if they're missing.
+3. Check that `ThirdParty/tracks-rs/unity/Runtime/Plugins/macOS/libtracks_rs.dylib` and its `.meta` exist, then open the project.
+
+If macOS blocks the library ("cannot be opened because the developer cannot be verified"), remove the quarantine flag: `xattr -dr com.apple.quarantine ThirdParty/tracks-rs/unity/Runtime/Plugins/macOS`.
+
+### Windows x64
+1. Install the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload. Rust's MSVC toolchain needs its linker.
+2. With [Git for Windows](https://git-scm.com/download/win) installed, run this from **Git Bash**:
+   ```bash
+   cd ThirdParty/tracks-rs
+   ./build-native.sh win-x64
+   ```
+   Without Git Bash, build and copy by hand from PowerShell:
+   ```powershell
+   cd ThirdParty\tracks-rs
+   rustup target add x86_64-pc-windows-msvc
+   cargo build --release --target x86_64-pc-windows-msvc
+   Copy-Item target\x86_64-pc-windows-msvc\release\tracks_rs.dll unity\Runtime\Plugins\Windows\x86_64\tracks_rs.dll
+   ```
+   The existing `.meta` stays valid, since the file name doesn't change.
+
+### Linux x64
+```bash
+cd ThirdParty/tracks-rs
+./build-native.sh linux-x64          # add win-x64 to cross-compile with mingw-w64
+```
+
+### Rebuilding the managed bindings
+`./build-native.sh managed` checks out the C# bindings at the pinned commit and rebuilds `unity/Runtime/Managed/TracksRs.dll`. It needs the [.NET SDK](https://dotnet.microsoft.com/download) (8 or later). Run it only after changing the pinned commit.
+
 ## Localizing UI text and tooltips
 
 All user-facing ChroMapper text should use Unity Localization rather than a literal string.

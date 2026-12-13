@@ -8,6 +8,7 @@ using Beatmap.Base.Customs;
 using Beatmap.Containers;
 using Beatmap.Enums;
 using SimpleJSON;
+using TracksRs;
 
 namespace Beatmap.Animations
 {
@@ -133,11 +134,8 @@ namespace Beatmap.Animations
                 if (jsonTime is not float sampleTime)
                     return property.TryGetEvaluatedValue(out normalized);
 
-                if (property.HasValueAt(sampleTime))
-                {
-                    normalized = property.GetLerpedValue(sampleTime);
+                if (property.TryGetValueAt(sampleTime, out normalized))
                     return true;
-                }
             }
 
             normalized = float.NaN;
@@ -157,34 +155,20 @@ namespace Beatmap.Animations
         // Enhancements attach after parenting events load, so keep worldPositionStays for new children.
         public bool ParentWorldPositionStays;
 
+        // The tracks-rs engine evaluates this track's events; this animator applies their values to its children.
+        internal EngineTrack EngineTrack;
+
         public void AddEvent(BaseCustomEvent ev, bool refresh = true)
         {
+            TracksEngine.AddTrackEvent(ev, EngineTrack.Name);
             foreach (var jprop in ev.Data)
             {
-                // In heck, null stops writing this property, and objects already holding a value keep it.
-                if ((jprop.Value == null || jprop.Value.IsNull)
-                    && !ObjectPathAnimationRegistry.IsColor(jprop.Key))
+                if (!AnimatedProperties.ContainsKey(jprop.Key)
+                    && AnimationPropertyMap.TryGetTrackProperty(jprop.Key, out var property)
+                    && EngineTrack.HasValueEvents(property.Name))
                 {
-                    if (AnimatedProperties.Remove(jprop.Key))
-                    {
-                        childPushers.Remove(jprop.Key);
-                    }
-
-                    continue;
+                    AddProperty(jprop.Key, property.Name);
                 }
-
-                var p = new IPointDefinition.UntypedParams
-                {
-                    Key = jprop.Key,
-                    Points = jprop.Value,
-                    Easing = ev.DataEasing,
-                    Time = ev.JsonTime,
-                    Duration = ev.DataDuration ?? 0,
-                    TimeBegin = ev.JsonTime,
-                    TimeEnd = ev.JsonTime + (ev.DataDuration ?? 0),
-                    Repeat = ev.DataRepeat ?? 0
-                };
-                AddPointDef(p, jprop.Key, ev);
             }
 
             if (refresh)
@@ -195,10 +179,10 @@ namespace Beatmap.Animations
 
         public void RemoveEvent(BaseCustomEvent ev)
         {
+            TracksEngine.RemoveTrackEvent(ev, EngineTrack.Name);
             foreach (var pair in properties)
             {
                 var prop = pair.Key;
-                pair.Value.RemoveEvent(ev);
                 if (pair.Value.IsEmpty())
                 {
                     foreach (var child in CachedChildren)
@@ -219,7 +203,6 @@ namespace Beatmap.Animations
             notePoseContributors?.Clear();
             foreach (var prop in AnimatedProperties)
             {
-                prop.Value.Sort();
                 properties.Add(prop);
                 ObjectAnimator.NotePoseContributor.AddTo(ref notePoseContributors, prop.Value);
             }
@@ -406,113 +389,93 @@ namespace Beatmap.Animations
             }
         }
 
-        private void AddPointDef(IPointDefinition.UntypedParams p, string key, BaseCustomEvent source)
+        private void AddProperty(string key, PropertyNames name)
         {
             switch (key)
             {
                 case AnimationPropertyKeys.LegacyDissolveKey:
                 case AnimationPropertyKeys.DissolveKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.Opacity.Add(f), PointDataParsers.ParseFloat, p, 1);
+                    AddProperty<float>(key, name, (ObjectAnimator animator, float f) => animator.Opacity.Add(f), 1);
                     break;
                 case AnimationPropertyKeys.LegacyDissolveArrowKey:
                 case AnimationPropertyKeys.DissolveArrowKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.OpacityArrow.Add(f), PointDataParsers.ParseFloat, p, 1);
+                    AddProperty<float>(key, name, (ObjectAnimator animator, float f) => animator.OpacityArrow.Add(f), 1);
                     break;
                 case AnimationPropertyKeys.LegacyLocalRotationKey:
                 case AnimationPropertyKeys.LocalRotationKey:
-                    AddPointDef<Quaternion>(source, (ObjectAnimator animator, Quaternion v) => animator.LocalRotation.Add(v), PointDataParsers.ParseQuaternion, p, Quaternion.identity, NotePoseChannel.LocalRotation);
+                    AddProperty<Quaternion>(key, name, (ObjectAnimator animator, Quaternion v) => animator.LocalRotation.Add(v), Quaternion.identity, NotePoseChannel.LocalRotation);
                     break;
                 case AnimationPropertyKeys.RotationKey:
-                    AddPointDef<Quaternion>(source, (ObjectAnimator animator, Quaternion v) => { if (animator.TargetType == ObjectAnimator.TargetTypes.Transform) animator.WorldRotation.Add(v); }, PointDataParsers.ParseQuaternion, p, Quaternion.identity);
+                    AddProperty<Quaternion>(key, name, (ObjectAnimator animator, Quaternion v) => { if (animator.TargetType == ObjectAnimator.TargetTypes.Transform) animator.WorldRotation.Add(v); }, Quaternion.identity);
                     break;
                 case AnimationPropertyKeys.LegacyRotationKey:
                 case AnimationPropertyKeys.OffsetWorldRotationKey:
-                    AddPointDef<Quaternion>(source, (ObjectAnimator animator, Quaternion v) => animator.WorldRotation.Add(v), PointDataParsers.ParseQuaternion, p, Quaternion.identity, NotePoseChannel.WorldRotation);
+                    AddProperty<Quaternion>(key, name, (ObjectAnimator animator, Quaternion v) => animator.WorldRotation.Add(v), Quaternion.identity, NotePoseChannel.WorldRotation);
                     break;
                 case AnimationPropertyKeys.LegacyPositionKey:
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) => animator.OffsetPosition.Add(v * BeatmapConstant.LaneSize), PointDataParsers.ParseVector3, p, Vector3.zero, NotePoseChannel.Offset);
+                    AddProperty<Vector3>(key, name, (ObjectAnimator animator, Vector3 v) => animator.OffsetPosition.Add(v * BeatmapConstant.LaneSize), Vector3.zero, NotePoseChannel.Offset);
                     break;
                 case AnimationPropertyKeys.OffsetPositionKey:
                     // Convert gameplay offsets from lane units to world units.
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) => { if (animator.TargetType == ObjectAnimator.TargetTypes.GameplayObject) animator.OffsetPosition.Add(v * BeatmapConstant.LaneSize); }, PointDataParsers.ParseVector3, p, Vector3.zero, NotePoseChannel.Offset);
+                    AddProperty<Vector3>(key, name, (ObjectAnimator animator, Vector3 v) => { if (animator.TargetType == ObjectAnimator.TargetTypes.GameplayObject) animator.OffsetPosition.Add(v * BeatmapConstant.LaneSize); }, Vector3.zero, NotePoseChannel.Offset);
                     break;
                 case AnimationPropertyKeys.LegacyLocalPositionKey:
-                    AddPointDef<Vector3>(
-                        source,
-                        (ObjectAnimator animator, Vector3 v) =>
+                    AddProperty<Vector3>(key, name, (ObjectAnimator animator, Vector3 v) =>
                         {
                             if (animator.TargetType == ObjectAnimator.TargetTypes.Transform)
                                 animator.LocalPosition.Add(v * BeatmapConstant.LaneSize);
                         },
-                        PointDataParsers.ParseVector3,
-                        p,
                         Vector3.zero);
                     break;
                 case AnimationPropertyKeys.LocalPositionKey:
-                    AddPointDef<Vector3>(
-                        source,
-                        (ObjectAnimator animator, Vector3 v) =>
+                    AddProperty<Vector3>(key, name, (ObjectAnimator animator, Vector3 v) =>
                         {
                             if (animator.TargetType == ObjectAnimator.TargetTypes.Transform)
                                 animator.LocalPosition.Add(v);
                         },
-                        PointDataParsers.ParseVector3,
-                        p,
                         Vector3.zero);
                     break;
                 case AnimationPropertyKeys.PositionKey:
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) =>
+                    AddProperty<Vector3>(key, name, (ObjectAnimator animator, Vector3 v) =>
                     {
                         if (animator.TargetType == ObjectAnimator.TargetTypes.Transform)
                         {
                             animator.WorldPosition.Add(v);
                         }
-                    }, PointDataParsers.ParseVector3, p, Vector3.zero);
+                    }, Vector3.zero);
                     break;
                 case AnimationPropertyKeys.LegacyScaleKey:
                 case AnimationPropertyKeys.ScaleKey:
-                    AddPointDef<Vector3>(source, (ObjectAnimator animator, Vector3 v) => animator.Scale.Add(v), PointDataParsers.ParseVector3, p, Vector3.one);
+                    AddProperty<Vector3>(key, name, (ObjectAnimator animator, Vector3 v) => animator.Scale.Add(v), Vector3.one);
                     break;
                 case AnimationPropertyKeys.LegacyColorKey:
                 case AnimationPropertyKeys.ColorKey:
-                    AddPointDef<Color>(source, (ObjectAnimator animator, Color v) => { if (animator.TargetType != ObjectAnimator.TargetTypes.Transform) animator.Colors.Add(v); }, PointDataParsers.ParseColor, p, Color.white, NotePoseChannel.Color);
+                    AddProperty<Color>(key, name, (ObjectAnimator animator, Color v) => { if (animator.TargetType != ObjectAnimator.TargetTypes.Transform) animator.Colors.Add(v); }, Color.white, NotePoseChannel.Color);
                     break;
                 case AnimationPropertyKeys.LegacyTimeKey:
                 case AnimationPropertyKeys.TimeKey:
-                    AddPointDef<float>(source, null, PointDataParsers.ParseFloat, p, -1);
+                    AddProperty<float>(key, name, null, -1);
                     break;
                 case AnimationPropertyKeys.LegacyInteractableKey:
                 case AnimationPropertyKeys.InteractableKey:
-                    AddPointDef<float>(source, (ObjectAnimator animator, float f) => animator.Interactable.Add(f), PointDataParsers.ParseFloat, p, 1);
+                    AddProperty<float>(key, name, (ObjectAnimator animator, float f) => animator.Interactable.Add(f), 1);
                     break;
             }
         }
 
-        private void AddPointDef<T>(BaseCustomEvent source, Action<ObjectAnimator, T> _setter, PointDefinition<T>.Parser parser, IPointDefinition.UntypedParams p, T _default, NotePoseChannel poseChannel = NotePoseChannel.None) where T : struct
+        private void AddProperty<T>(string key, PropertyNames name, Action<ObjectAnimator, T> _setter, T _default, NotePoseChannel poseChannel = NotePoseChannel.None) where T : struct
         {
-            if (AnimateProperty<T>.SkipsMissingPointDefinition(p, source))
-                return;
-
-            var animateProperty = GetAnimateProperty<T>(p.Key, _default);
-            animateProperty.PoseChannel = poseChannel;
-            if (p.Points == null || p.Points.IsNull)
-                animateProperty.AddNullDefinition(p.Time, source);
-            else
-            {
-                animateProperty.AddPointDef(parser, p, source);
-                BaseProviderManager.HasLiveTrackPoseInputs |= animateProperty.PointDefinitions.Count > 0
-                    && animateProperty.PointDefinitions[^1].ReadsLivePose;
-            }
+            var animateProperty = new TrackValueProperty<T>(EngineTrack, name, _default) { PoseChannel = poseChannel };
+            AnimatedProperties[key] = animateProperty;
 
             // Gameplay objects resolve time in authored track order; the track only evaluates its value.
             if (_setter == null)
             {
-                animateProperty.Setter = static _ => { };
                 return;
             }
 
-            var isScale = p.Key is AnimationPropertyKeys.ScaleKey or AnimationPropertyKeys.LegacyScaleKey;
-            var isColor = ObjectPathAnimationRegistry.IsColor(p.Key);
+            var isScale = key is AnimationPropertyKeys.ScaleKey or AnimationPropertyKeys.LegacyScaleKey;
+            var isColor = ObjectPathAnimationRegistry.IsColor(key);
             animateProperty.Setter = value =>
             {
                 if (pushedChildren.Count == 0)
@@ -540,9 +503,7 @@ namespace Beatmap.Animations
                         {
                             // Chroma reads gameplay colors before Heck dispatches this frame's AnimateTrack events.
                             var sampleTime = GetGameplayColorSampleTime(Atsc.CurrentJsonTime);
-                            hasColorValue = animateProperty.HasValueAt(sampleTime);
-                            if (hasColorValue)
-                                colorValue = animateProperty.GetLerpedValue(sampleTime);
+                            hasColorValue = animateProperty.TryGetValueAt(sampleTime, out colorValue);
                             colorSampled = true;
                         }
                         if (hasColorValue)
@@ -553,7 +514,7 @@ namespace Beatmap.Animations
                 }
             };
 
-            childPushers[p.Key] = (child, useEvaluatedValue) =>
+            childPushers[key] = (child, useEvaluatedValue) =>
             {
                 if (useEvaluatedValue)
                 {
@@ -566,25 +527,10 @@ namespace Beatmap.Animations
                 var time = Atsc.CurrentJsonTime;
                 if (isColor && UIMode.PreviewMode && child.TargetType == ObjectAnimator.TargetTypes.GameplayObject)
                     time = GetGameplayColorSampleTime(time);
-                if (animateProperty.HasValueAt(time))
-                {
-                    var sampleTime = isScale && child.IsNote ? GetPreviousFrameSampleTime(time) : time;
-                    _setter(child, animateProperty.GetLerpedValue(time, sampleTime));
-                }
+                var sampleTime = isScale && child.IsNote ? GetPreviousFrameSampleTime(time) : time;
+                if (animateProperty.TryGetValueAt(time, sampleTime, out var sample))
+                    _setter(child, sample);
             };
-        }
-
-        private AnimateProperty<T> GetAnimateProperty<T>(string key, T _default) where T : struct
-        {
-            if (!AnimatedProperties.ContainsKey(key))
-            {
-                AnimatedProperties[key] = new AnimateProperty<T>(
-                    new List<PointDefinition<T>>(),
-                    null,
-                    _default
-                );
-            }
-            return AnimatedProperties[key] as AnimateProperty<T>;
         }
     }
 }

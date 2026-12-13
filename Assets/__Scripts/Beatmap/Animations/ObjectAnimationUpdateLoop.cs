@@ -63,6 +63,7 @@ namespace Beatmap.Animations
             {
                 return;
             }
+            BatchPaths();
             seekTargets.Run(static target => target.ApplyStoppedSeek());
         }
 
@@ -73,7 +74,16 @@ namespace Beatmap.Animations
 
         private void Update()
         {
+            BatchPaths();
             pathTargets.Run(static target => target.UpdateAnimation());
+        }
+
+        // Evaluate the engine at the current song time, then sample every object's track paths in one native call.
+        private void BatchPaths()
+        {
+            TracksEngine.EnsureFrame();
+            pathTargets.Run(static target => target.RequestPathBatch());
+            TracksEngine.FlushPaths();
         }
 
         private void LateUpdate()

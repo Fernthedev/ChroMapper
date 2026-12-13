@@ -1,0 +1,22 @@
+# Builds the tracks-rs native library for ChroMapper's Unity package (./unity).
+#
+# The engine itself is not copied here: this crate depends on the real tracks-rs
+# at a pinned commit and re-exports its C ABI from a cdylib named `tracks_rs`,
+# which is the library name the managed bindings P/Invoke.
+#
+# To update tracks-rs, change `rev` below (and TRACKS_RS_REV in build-native.sh),
+# then rebuild every platform the package ships. See README.md.
+[package]
+name = "chromapper-tracks-native"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "tracks_rs"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+# TODO: Use master rev
+tracks = { package = "tracks_rs", git = "https://github.com/bsq-ports/tracks-rs", rev = "df5ed89005d59b3a6b9a26ac244e9d737a52ab96", features = ["ffi", "json"] }
