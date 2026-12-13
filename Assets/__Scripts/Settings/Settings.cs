@@ -397,7 +397,8 @@ public class Settings
             }
         }
 
-        if (settingsFailed)
+        // PersistentUI doesn't exist outside play mode (e.g. OnValidate during a player build).
+        if (settingsFailed && PersistentUI.Instance != null)
         {
             PersistentUI.Instance.StartCoroutine(ShowFailedDialog());
         }

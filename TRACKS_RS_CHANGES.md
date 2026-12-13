@@ -157,7 +157,7 @@ While the song is stopped, a seek (`Atsc.OnTimeChangedEarly`) runs steps 3–9 i
 - **`LightPairRotationEffect`**: the environment Z sampler takes the callback's song-BPM beat directly instead of converting it to a JSON beat.
 - **`MapLoader`**: dropped the path-animation preparation pass. The cache is built on first attach instead.
 - **`BaseGrid`, `BeatmapRuntimeContext`, `BeatmapLogContext`**: small call-site updates. `AnimationLogContext` now takes `(source, property, points)`.
-- **`Main.asmdef`** references `TracksRs.Unity`. **`Packages/manifest.json`** adds `dev.totalbs.tracks-rs` as a local `file:` path (`packages-lock.json` changes with it).
+- **`Main.asmdef`** references `TracksRs.Unity`. **`Packages/manifest.json`** adds `dev.totalbs.tracks-rs` from `file:../ThirdParty/tracks-rs/unity` (`packages-lock.json` changes with it). `ThirdParty/tracks-rs` is a small crate that links tracks-rs at commit `df5ed89` (branch `chromapper-integration` on bsq-ports/tracks-rs) and builds the native library into that Unity package; see its `README.md`. `BUILD.md` explains how to build the native library on macOS, Windows and Linux.
 
 ### Design notes
 - **One clock, like Heck.** Every event (AnimateTrack, AssignPathAnimation, AnimateComponent) runs on song time, here the song-BPM beat. The old code ran AnimateTrack and AnimateComponent on JSON beats, which drifted from Heck after any BPM change. The timeline runs at 60 BPM, so one song-BPM beat is one timeline second. Base `baseSongTime` is real seconds.
@@ -177,10 +177,10 @@ While the song is stopped, a seek (`Atsc.OnTimeChangedEarly`) runs steps 3–9 i
 
 ## Before merging
 - Run the EditMode suite.
-- Switch `Packages/manifest.json` to `https://github.com/bsq-ports/tracks-rs.git?path=bindings/unity#<sha>` once the tracks-rs branch is merged.
+- Once `chromapper-integration` is merged into tracks-rs `main`, point `ThirdParty/tracks-rs` at the merge commit (see its `README.md`).
 - Run clippy and build Android for tracks-rs.
 - Check scrubbing, playback and editing on Noodle/Chroma maps against `master`, and check the profiler.
 
 ### Checklist
 - [x] The proposed code conforms to the code styling and guidelines set by the project's `.editorconfig` file. *(Not yet checked by the analyzers, since it hasn't compiled.)*
-- [ ] The proposed code is platform-agnostic __*OR*__ the platform-dependent code does not hinder ChroMapper's ability to run on other platforms. **No:** tracks-rs is a native plugin built for Linux x64 and Windows x64 only. There is no macOS build yet, so animation would not load on macOS.
+- [ ] The proposed code is platform-agnostic __*OR*__ the platform-dependent code does not hinder ChroMapper's ability to run on other platforms. **Partly:** tracks-rs is a native plugin. The repo ships Linux x64, Windows x64 and Android builds. macOS has no prebuilt library yet; `BUILD.md` explains how to build a universal one locally, and without it animation does not load on macOS.

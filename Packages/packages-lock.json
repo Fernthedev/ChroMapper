@@ -301,7 +301,7 @@
       "url": "https://packages.unity.com"
     },
     "dev.totalbs.tracks-rs": {
-      "version": "file:../../../CLionProjects/tracks-rs/bindings/unity",
+      "version": "file:../ThirdParty/tracks-rs/unity",
       "depth": 0,
       "source": "local",
       "dependencies": {}
