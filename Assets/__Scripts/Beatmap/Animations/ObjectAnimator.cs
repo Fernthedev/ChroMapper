@@ -1670,7 +1670,17 @@ namespace Beatmap.Animations
             var map = BeatSaberSongContainer.Instance.Map;
             var camera = TracksManager.CameraManager.PlayerCameraController;
             Vector3 previousParentLocalPosition;
-            if (note.LastNoteLookFrame >= frame && note.LastNoteLookFrame <= targetFrame)
+            var resume = note.LastNoteLookFrame >= frame && note.LastNoteLookFrame <= targetFrame;
+            // Evaluate every pose this replay samples in one batch.
+            var firstFrame = resume ? note.LastNoteLookFrame : frame;
+            if (!resume)
+                PrefetchNotePose(note, map, frame * step);
+            for (var f = firstFrame + 1; f <= targetFrame; f++)
+                PrefetchNotePose(note, map, f * step);
+            if (end > targetFrame * step + 0.000001f)
+                PrefetchNotePose(note, map, end);
+            TracksEngine.FlushSamples();
+            if (resume)
             {
                 frame = note.LastNoteLookFrame;
                 local = note.LastNoteLookFrameRotation;
@@ -1780,6 +1790,11 @@ namespace Beatmap.Animations
             var seedTime = Mathf.Max(0f, end - (frameCount + 1) * step);
             var local = Track.GetNoteSpawnRotation(note, seedTime);
             var camera = TracksManager.CameraManager.PlayerCameraController;
+            // Evaluate every pose this window samples in one batch.
+            PrefetchNotePose(note, map, seedTime);
+            for (var i = frameCount; i >= 0; i--)
+                PrefetchNotePose(note, map, Mathf.Max(0f, end - i * step));
+            TracksEngine.FlushSamples();
             SampleNotePose(
                 note,
                 seedTime,
@@ -1803,6 +1818,54 @@ namespace Beatmap.Animations
             }
 
             return local;
+        }
+
+        // Queue the engine samples SampleNotePoseAtTime reads for a pose at `lifetime`, at the same times it
+        // computes, so its reads hit the batch.
+        private void PrefetchNotePose(NoteContainer note, BaseDifficulty map, float lifetime)
+        {
+            if (!AnimatedTrack)
+                return;
+
+            var data = note.NoteData;
+            var beat = Mathf.LerpUnclamped(data.SpawnSongBpmTime, data.DespawnSongBpmTime, lifetime);
+            var jsonTime = (float)map.SongBpmTimeToJsonTime(beat).GetValueOrDefault(beat);
+            foreach (var source in tracks)
+            {
+                if (source.EngineTrack != null && source.NotePoseContributors.Length > 0)
+                    TracksEngine.PrefetchValue(source.EngineTrack, jsonTime);
+            }
+
+            if (notePoseContributors != null)
+            {
+                foreach (var contributor in notePoseContributors)
+                {
+                    switch (contributor.Property)
+                    {
+                        case TrackPathProperty<Vector3> vector:
+                            vector.PrefetchSample(beat);
+                            break;
+                        case TrackPathProperty<Quaternion> rotation:
+                            rotation.PrefetchSample(beat);
+                            break;
+                        case TrackPathProperty<Color> color:
+                            color.PrefetchSample(beat);
+                            break;
+                    }
+                }
+            }
+
+            if (tracks.Count > 0 && gameplayParentTrack.Animator != null)
+                gameplayParentTrack.Animator.PrefetchTrackParentPose(jsonTime);
+        }
+
+        // Queue the track values GetTrackParentPose reads at `jsonTime`, up the parent chain.
+        private void PrefetchTrackParentPose(float jsonTime)
+        {
+            if (trackParentHasAncestor)
+                trackParentAncestor.PrefetchTrackParentPose(jsonTime);
+            if (trackParentPropertySource != null && trackParentPropertySource.EngineTrack != null)
+                TracksEngine.PrefetchValue(trackParentPropertySource.EngineTrack, jsonTime);
         }
 
         private static Quaternion CalculateNoteLook(
@@ -2686,7 +2749,7 @@ namespace Beatmap.Animations
                 PointDefinition<T> points;
                 try
                 {
-                    points = new PointDefinition<T>(null, p, null);
+                    points = new PointDefinition<T>(null, p, null, source);
                 }
                 catch (Exception e)
                 {

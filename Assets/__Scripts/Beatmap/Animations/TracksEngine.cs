@@ -72,10 +72,20 @@ namespace Beatmap.Animations
         private static readonly ProfilerMarker applyMarker = new("TracksEngine.Apply");
         private static readonly ProfilerMarker trackValuesMarker = new("TracksEngine.TrackValues");
         private static readonly ProfilerMarker pathsMarker = new("TracksEngine.Paths");
+        private static readonly ProfilerMarker samplesMarker = new("TracksEngine.Samples");
+        // Single native calls outside any batch.
+        private static readonly ProfilerMarker valueAtMarker = new("TracksEngine.ValueAt");
+        private static readonly ProfilerMarker pathAtMarker = new("TracksEngine.PathAt");
+        private static readonly ProfilerMarker componentAtMarker = new("TracksEngine.ComponentAt");
 
-        // The timing of one AnimateTrack event on one property, for transform anchors and start times.
-        internal readonly struct ValueSpan
+        // The timing of one AnimateTrack event on one property, for transform anchors, start times and samples at
+        // times other than the current frame's.
+        internal sealed class ValueSpan
         {
+            // Margin, in song-BPM beats, past an event's end before its final value is treated as held. Times closer
+            // to the end ask the timeline, so float and double rounding cannot pick a different progress.
+            private const double SettleMargin = 1e-4;
+
             internal readonly float JsonStart;
             internal readonly float Start;
             internal readonly float Duration;
@@ -86,9 +96,14 @@ namespace Beatmap.Animations
             // requests with equal keys write the same value, so the second write changes nothing.
             internal readonly string InstantKey;
             internal readonly long Order;
+            // Points without base values: once the event holds its final value, that value never changes.
+            internal readonly bool Cacheable;
+
+            private bool hasSettledValue;
+            private TracksValue? settledValue;
 
             internal ValueSpan(float jsonStart, float start, float duration, int repeat, bool hasPoints,
-                bool constant, string instantKey, long order)
+                bool constant, string instantKey, long order, bool cacheable)
             {
                 JsonStart = jsonStart;
                 Start = start;
@@ -98,7 +113,48 @@ namespace Beatmap.Animations
                 Constant = constant;
                 InstantKey = instantKey;
                 Order = order;
+                Cacheable = cacheable;
             }
+
+            // True when this event's value at songTime is its final value: a single point, or every repeat elapsed.
+            internal bool IsSettled(float songTime)
+            {
+                if (!Cacheable)
+                    return false;
+                if (Constant || Duration <= 0f)
+                    return true;
+
+                return (double)songTime - Start >= ((double)Duration * (Repeat + 1)) + SettleMargin;
+            }
+
+            internal bool TryGetSettledValue(out TracksValue? value)
+            {
+                value = settledValue;
+                return hasSettledValue;
+            }
+
+            internal void SetSettledValue(TracksValue? value)
+            {
+                settledValue = value;
+                hasSettledValue = true;
+            }
+        }
+
+        // Index of the last span starting at or before songTime, or -1. Of equal starts the last added wins, as on
+        // the timeline.
+        internal static int FindActiveSpan(List<ValueSpan> spans, float songTime)
+        {
+            int lo = 0, hi = spans.Count;
+            while (lo < hi)
+            {
+                var mid = (lo + hi) >> 1;
+                if (spans[mid].Start <= songTime)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+
+            return lo - 1;
         }
 
         private enum EntryKind : byte
@@ -140,9 +196,20 @@ namespace Beatmap.Animations
         private static readonly List<(EventData Data, Entry Entry)> pending = new();
         private static long order;
 
+        // Whether any event reads base values (head position, smoothing). Without them, the tracks' state depends
+        // only on song time and the events, so a paused frame need not apply the timeline again.
+        private static bool usesBaseProviders;
+
         private static int evaluatedFrame = -1;
         private static int evaluatedVersion = -1;
         private static float evaluatedSongTime = float.NaN;
+
+        // Objects' own points, sampled with the frame's path batch.
+        private static BasePointDefinition[] pointDefinitions = new BasePointDefinition[256];
+        private static float[] pointTimes = new float[256];
+        private static TracksValue[] pointResults = new TracksValue[256];
+        private static bool[] pointIsLast = new bool[256];
+        private static int pointCount;
 
         private static PathQuery[] pathQueries = new PathQuery[256];
         private static TrackPathValues[] pathResults = new TrackPathValues[256];
@@ -151,6 +218,22 @@ namespace Beatmap.Animations
         private static int pathBatchFrame = -1;
         private static int pathBatchVersion = -1;
         private static float pathBatchSongTime = float.NaN;
+
+        // Samples at times other than the frame's, evaluated in batches: callers that know their sample times queue
+        // them (PrefetchValue, PrefetchPath) and evaluate them in one call each (FlushSamples). The cache lasts one
+        // frame and one event version.
+        private static readonly Dictionary<(int Track, float JsonTime), int> valueSampleSlots = new();
+        private static readonly Dictionary<(int Track, float SongTime, float PointTime), int> pathSampleSlots = new();
+        private static TimelineQuery[] valueSampleQueries = new TimelineQuery[256];
+        private static TrackValues[] valueSampleResults = new TrackValues[256];
+        private static TimelineQuery[] pathSampleQueries = new TimelineQuery[256];
+        private static TrackPathValues[] pathSampleResults = new TrackPathValues[256];
+        private static int valueSampleCount;
+        private static int valueSamplesEvaluated;
+        private static int pathSampleCount;
+        private static int pathSamplesEvaluated;
+        private static int sampleCacheFrame = -1;
+        private static int sampleCacheVersion = -1;
 
         // Bumped on every event change, so values evaluated before it are known to be stale.
         internal static int Version { get; private set; }
@@ -282,6 +365,7 @@ namespace Beatmap.Animations
         internal static float? ComponentValueAt(string channel, float songTime)
         {
             FlushPending();
+            using var _ = componentAtMarker.Auto();
             BaseProviderManager.Tick();
             var value = ComponentTimeline.ValueAt(songTime, componentTrack,
                 EventTarget.ByName(TracksEventKind.AnimateTrack, channel), BaseProviderManager.Context);
@@ -316,6 +400,7 @@ namespace Beatmap.Animations
                 data.Dispose();
             pending.Clear();
             entries.Clear();
+            usesBaseProviders = false;
             if (holder != null)
             {
                 timeline.Clear();
@@ -340,8 +425,13 @@ namespace Beatmap.Animations
                 return;
 
             var songTime = atsc.CurrentSongBpmTime;
-            if (evaluatedFrame == Time.frameCount && evaluatedSongTime == songTime && evaluatedVersion == Version)
+            var frame = Time.frameCount;
+            if (evaluatedSongTime == songTime && evaluatedVersion == Version
+                && (evaluatedFrame == frame || !usesBaseProviders))
+            {
+                evaluatedFrame = frame;
                 return;
+            }
 
             BaseProviderManager.Tick();
             using (applyMarker.Auto())
@@ -353,7 +443,7 @@ namespace Beatmap.Animations
                     holder.GetValues(keys.AsSpan(0, trackList.Count), values.AsSpan(0, trackList.Count));
             }
 
-            evaluatedFrame = Time.frameCount;
+            evaluatedFrame = frame;
             evaluatedSongTime = songTime;
             evaluatedVersion = Version;
             FrameSongTime = songTime;
@@ -368,11 +458,36 @@ namespace Beatmap.Animations
             if (jsonTime == FrameJsonTime)
                 return TrackValueReader<T>.Read(values[track.Index], name, out value);
 
-            // TODO(tracks-rs): batch off-frame samples (preview delays, parent poses, note look history). There is
-            // no batched timeline query yet, so each one is a separate native call.
-            BaseProviderManager.Tick();
-            var result = Timeline.ValueAt(ToSongTime(jsonTime), track.Key,
-                EventTarget.ByProperty(TracksEventKind.AnimateTrack, name), BaseProviderManager.Context);
+            // Resolve the active event here: no event, a null event and a held final value need no native call.
+            var songTime = ToSongTime(jsonTime);
+            var spans = track.Spans[(int)name];
+            var index = spans == null ? -1 : FindActiveSpan(spans, songTime);
+            if (index < 0 || !spans[index].HasPoints)
+            {
+                value = default;
+                return false;
+            }
+
+            var span = spans[index];
+            if (TryReadValueSample(track, jsonTime, out var sampled))
+                return TrackValueReader<T>.Read(sampled, name, out value);
+
+            TracksValue? result;
+            if (span.IsSettled(songTime))
+            {
+                if (!span.TryGetSettledValue(out result))
+                {
+                    result = SampleTimeline(track, name, songTime);
+                    span.SetSettledValue(result);
+                }
+            }
+            else
+            {
+                // A sample nobody prefetched: one native call. Callers that know their sample times in advance
+                // prefetch them instead (PrefetchValue).
+                result = SampleTimeline(track, name, songTime);
+            }
+
             if (result is TracksValue sample)
             {
                 value = PointValueType<T>.FromTracks(sample);
@@ -383,12 +498,31 @@ namespace Beatmap.Animations
             return false;
         }
 
+        private static TracksValue? SampleTimeline(EngineTrack track, PropertyNames name, float songTime)
+        {
+            using var _ = valueAtMarker.Auto();
+            BaseProviderManager.Tick();
+            return Timeline.ValueAt(songTime, track.Key,
+                EventTarget.ByProperty(TracksEventKind.AnimateTrack, name), BaseProviderManager.Context);
+        }
+
         // A track's path at a song-BPM beat, sampled at a point time (normalized object lifetime). Null when no
         // path is active.
         internal static bool TryGetPath<T>(EngineTrack track, PropertyNames name, float songTime, float pointTime,
             out T value) where T : struct
         {
             FlushPending();
+            // No path event has started yet: the timeline has no path for this property.
+            if (!track.HasPathEvents(name) || songTime < track.PathStarts[(int)name])
+            {
+                value = default;
+                return false;
+            }
+
+            if (TryReadPathSample(track, songTime, pointTime, out var sampled))
+                return PathValueReader<T>.Read(sampled, name, out value);
+
+            using var _ = pathAtMarker.Auto();
             BaseProviderManager.Tick();
             var result = Timeline.PathInterpolate(songTime, track.Key,
                 EventTarget.ByProperty(TracksEventKind.AssignPathAnimation, name), pointTime,
@@ -401,6 +535,156 @@ namespace Beatmap.Animations
 
             value = default;
             return false;
+        }
+
+        // Queue a track's values at a JSON beat for the next FlushSamples. The current frame's beat needs no queue.
+        internal static void PrefetchValue(EngineTrack track, float jsonTime)
+        {
+            ValidateSampleCache();
+            if (jsonTime == FrameJsonTime || valueSampleSlots.ContainsKey((track.Index, jsonTime)))
+                return;
+
+            if (valueSampleCount == valueSampleQueries.Length)
+            {
+                Array.Resize(ref valueSampleQueries, valueSampleCount * 2);
+                Array.Resize(ref valueSampleResults, valueSampleCount * 2);
+            }
+
+            valueSampleSlots.Add((track.Index, jsonTime), valueSampleCount);
+            valueSampleQueries[valueSampleCount++] = new TimelineQuery(track.Key, ToSongTime(jsonTime));
+        }
+
+        // Queue a track's paths at a song-BPM beat, sampled at a point time, for the next FlushSamples.
+        internal static void PrefetchPath(EngineTrack track, float songTime, float pointTime)
+        {
+            ValidateSampleCache();
+            if (songTime < MinPathStart(track) || pathSampleSlots.ContainsKey((track.Index, songTime, pointTime)))
+                return;
+
+            if (pathSampleCount == pathSampleQueries.Length)
+            {
+                Array.Resize(ref pathSampleQueries, pathSampleCount * 2);
+                Array.Resize(ref pathSampleResults, pathSampleCount * 2);
+            }
+
+            pathSampleSlots.Add((track.Index, songTime, pointTime), pathSampleCount);
+            pathSampleQueries[pathSampleCount++] = new TimelineQuery(track.Key, songTime, pointTime);
+        }
+
+        // Evaluate every queued sample: one native call for values and one for paths, at any mix of times.
+        internal static void FlushSamples()
+        {
+            ValidateSampleCache();
+            if (valueSamplesEvaluated == valueSampleCount && pathSamplesEvaluated == pathSampleCount)
+                return;
+
+            FlushPending();
+            BaseProviderManager.Tick();
+            using (samplesMarker.Auto())
+            {
+                if (valueSampleCount > valueSamplesEvaluated)
+                {
+                    var count = valueSampleCount - valueSamplesEvaluated;
+                    Timeline.GetValues(valueSampleQueries.AsSpan(valueSamplesEvaluated, count),
+                        valueSampleResults.AsSpan(valueSamplesEvaluated, count), BaseProviderManager.Context);
+                    valueSamplesEvaluated = valueSampleCount;
+                }
+
+                if (pathSampleCount > pathSamplesEvaluated)
+                {
+                    var count = pathSampleCount - pathSamplesEvaluated;
+                    Timeline.GetPathValues(pathSampleQueries.AsSpan(pathSamplesEvaluated, count),
+                        pathSampleResults.AsSpan(pathSamplesEvaluated, count), BaseProviderManager.Context);
+                    pathSamplesEvaluated = pathSampleCount;
+                }
+            }
+        }
+
+        private static bool TryReadValueSample(EngineTrack track, float jsonTime, out TrackValues values)
+        {
+            ValidateSampleCache();
+            if (valueSampleSlots.TryGetValue((track.Index, jsonTime), out var slot) && slot < valueSamplesEvaluated)
+            {
+                values = valueSampleResults[slot];
+                return true;
+            }
+
+            values = default;
+            return false;
+        }
+
+        private static bool TryReadPathSample(EngineTrack track, float songTime, float pointTime,
+            out TrackPathValues values)
+        {
+            ValidateSampleCache();
+            if (pathSampleSlots.TryGetValue((track.Index, songTime, pointTime), out var slot)
+                && slot < pathSamplesEvaluated)
+            {
+                values = pathSampleResults[slot];
+                return true;
+            }
+
+            values = default;
+            return false;
+        }
+
+        // Samples are kept for one frame (base values change between frames) and one event version.
+        private static void ValidateSampleCache()
+        {
+            var frame = Time.frameCount;
+            if (sampleCacheFrame == frame && sampleCacheVersion == Version)
+                return;
+
+            sampleCacheFrame = frame;
+            sampleCacheVersion = Version;
+            valueSampleSlots.Clear();
+            pathSampleSlots.Clear();
+            valueSampleCount = valueSamplesEvaluated = 0;
+            pathSampleCount = pathSamplesEvaluated = 0;
+        }
+
+        // The earliest start of any of the track's path events, or infinity when it has none.
+        private static float MinPathStart(EngineTrack track)
+        {
+            var start = float.PositiveInfinity;
+            for (var i = 0; i < PropertyCount; i++)
+            {
+                if (track.PathCounts[i] > 0)
+                    start = Mathf.Min(start, track.PathStarts[i]);
+            }
+
+            return start;
+        }
+
+        // Queue an object's own points at a point time for the next path batch. Returns its slot.
+        internal static int RequestPoints(BasePointDefinition definition, float pointTime)
+        {
+            if (pointCount == pointDefinitions.Length)
+            {
+                Array.Resize(ref pointDefinitions, pointCount * 2);
+                Array.Resize(ref pointTimes, pointCount * 2);
+                Array.Resize(ref pointResults, pointCount * 2);
+                Array.Resize(ref pointIsLast, pointCount * 2);
+            }
+
+            pointDefinitions[pointCount] = definition;
+            pointTimes[pointCount] = pointTime;
+            return pointCount++;
+        }
+
+        // Read a batched points sample. False when the batch is stale.
+        internal static bool TryReadPoints(int batchId, int slot, out TracksValue value, out bool isLast)
+        {
+            if (batchId != pathBatchId || pathBatchFrame != Time.frameCount)
+            {
+                value = default;
+                isLast = false;
+                return false;
+            }
+
+            value = pointResults[slot];
+            isLast = pointIsLast[slot];
+            return true;
         }
 
         // Queue a path sample at the current frame's song time for the next batch. Returns its slot.
@@ -427,9 +711,19 @@ namespace Beatmap.Animations
                     holder.GetPathValues(pathQueries.AsSpan(0, pathQueryCount), pathResults.AsSpan(0, pathQueryCount),
                         BaseProviderManager.Context);
                 }
+
+                if (pointCount > 0)
+                {
+                    BasePointDefinition.InterpolateBatch(pointDefinitions.AsSpan(0, pointCount),
+                        pointTimes.AsSpan(0, pointCount), pointResults.AsSpan(0, pointCount),
+                        pointIsLast.AsSpan(0, pointCount), BaseProviderManager.Context);
+                    // Results are kept for the frame; the definitions are not needed until the next batch.
+                    Array.Clear(pointDefinitions, 0, pointCount);
+                }
             }
 
             pathQueryCount = 0;
+            pointCount = 0;
             pathBatchId++;
             pathBatchFrame = Time.frameCount;
             pathBatchVersion = Version;
@@ -501,6 +795,7 @@ namespace Beatmap.Animations
 
             var constant = false;
             string instantKey = null;
+            var readsBaseValues = points != null && points.HasBaseProvider;
             if (points != null)
             {
                 constant = points.Count == 1 && !points.HasBaseProvider;
@@ -541,8 +836,9 @@ namespace Beatmap.Animations
 
             list.Add(entry);
             pending.Add((data, entry));
+            usesBaseProviders |= readsBaseValues;
             Record(entry, new ValueSpan(ev.JsonTime, start, duration, repeat, hasPoints, constant, instantKey,
-                entry.Order));
+                entry.Order, hasPoints && !readsBaseValues));
             Version++;
         }
 

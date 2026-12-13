@@ -232,6 +232,20 @@ namespace Beatmap.Animations
                 child.InvalidateGeometryAnchors();
         }
 
+        // Queue the lagged samples this frame's setters read (Preview delays note scale and gameplay colors), so
+        // every track's lagged values are evaluated in one batch before UpdateAnimation.
+        internal void PrefetchFrameSamples()
+        {
+            if (!UIMode.PreviewMode || EngineTrack == null || CachedChildren.Count == 0)
+                return;
+
+            var time = Atsc.CurrentJsonTime;
+            if (EngineTrack.HasValueEvents(TracksRs.PropertyNames.Scale))
+                TracksEngine.PrefetchValue(EngineTrack, GetPreviousFrameSampleTime(time));
+            if (EngineTrack.HasValueEvents(TracksRs.PropertyNames.Color))
+                TracksEngine.PrefetchValue(EngineTrack, GetGameplayColorSampleTime(time));
+        }
+
         public void UpdateAnimation() => DoUpdate();
 
         private void DoUpdate()

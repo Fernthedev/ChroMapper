@@ -6,7 +6,7 @@ ChroMapper evaluates Heck point definitions and track animation with [tracks-rs]
 - **`unity/`**: the Unity package (`dev.totalbs.tracks-rs`) that ChroMapper loads through `Packages/manifest.json`. It contains the managed `TracksRs.dll`, the Unity helpers and the prebuilt native libraries.
 - **`build-native.sh`**: builds this crate and copies the result into `unity/Runtime/Plugins`.
 
-**Pinned commit:** [`df5ed89`](https://github.com/bsq-ports/tracks-rs/commit/df5ed89005d59b3a6b9a26ac244e9d737a52ab96) on the `chromapper-integration` branch.
+**Pinned commit:** [`905db11`](https://github.com/bsq-ports/tracks-rs/commit/905db11ec697a7dffd8f743493585cec5e6789a8) on the `chromapper-integration` branch.
 
 **Shipped libraries:** Linux x64, Windows x64 and Android. There is no macOS library; Mac users build one first. `BUILD.md` at the repo root has the steps for each OS.
 

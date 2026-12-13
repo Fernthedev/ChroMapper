@@ -19,4 +19,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # TODO: Use master rev
-tracks = { package = "tracks_rs", git = "https://github.com/bsq-ports/tracks-rs", rev = "df5ed89005d59b3a6b9a26ac244e9d737a52ab96", features = ["ffi", "json"] }
+tracks = { package = "tracks_rs", git = "https://github.com/bsq-ports/tracks-rs", rev = "905db11ec697a7dffd8f743493585cec5e6789a8", features = ["ffi", "json"] }

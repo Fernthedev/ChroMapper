@@ -54,8 +54,11 @@ namespace Beatmap.Animations
         // caller samples with the points' own time.
         private readonly float timeBegin;
         private readonly float timeEnd;
-        private readonly BasePointDefinition native;
+        private readonly ParsedPoints parsed;
         private readonly float lastPointTime;
+        private int batchId = -1;
+        private int batchSlot = -1;
+        private float batchTime = float.NaN;
 
         // Legacy signature, kept for the callers that pass a value parser: tracks-rs decodes the points by T.
         public delegate T Parser(JSONArray data, ref int i);
@@ -66,10 +69,32 @@ namespace Beatmap.Animations
             StartTime = start;
         }
 
+        // `cache` keeps the parsed points with an object's prepared definition, so a pooled object that spawns again
+        // reuses them instead of parsing its JSON again.
+        internal PointDefinition(
+            Parser parser,
+            IPointDefinition.UntypedParams p,
+            BaseCustomEvent source,
+            ObjectPathAnimationRegistry.Definition cache)
+            : this(parser, p, source, cache?.Parsed as ParsedPoints)
+        {
+            if (cache != null && parsed != null)
+                cache.Parsed = parsed;
+        }
+
         public PointDefinition(
             Parser parser,
             IPointDefinition.UntypedParams p,
             BaseCustomEvent source)
+            : this(parser, p, source, (ParsedPoints)null)
+        {
+        }
+
+        private PointDefinition(
+            Parser parser,
+            IPointDefinition.UntypedParams p,
+            BaseCustomEvent source,
+            ParsedPoints reuse)
         {
             Source = source;
             StartTime = p.Time;
@@ -80,24 +105,33 @@ namespace Beatmap.Animations
             // Use Heck's curve variants for event easing, including Back, Bounce, Elastic, and Expo.
             Easing = global::Easing.HeckNamed(p.Easing ?? LinearEasingKey);
 
+            parsed = reuse != null && reuse.Type == PointValueType<T>.Type ? reuse : Parse(p, source);
+            if (parsed == null)
+                return;
+
+            PointCount = parsed.Count;
+            HasBaseProvider = parsed.HasBaseProvider;
+            lastPointTime = ResolveTime(parsed.LastRawTime);
+        }
+
+        private static ParsedPoints Parse(IPointDefinition.UntypedParams p, BaseCustomEvent source)
+        {
             var data = ResolvePointsNode(p);
             if (data == null || data.Count == 0)
-                return;
+                return null;
 
             try
             {
-                native = BasePointDefinition.Parse(data.ToString(), PointValueType<T>.Type, BaseProviderManager.Context);
+                var native = BasePointDefinition.Parse(data.ToString(), PointValueType<T>.Type,
+                    BaseProviderManager.Context);
+                return new ParsedPoints(native, PointValueType<T>.Type, LastPointRawTime(data));
             }
             catch (TracksException e)
             {
                 Debug.LogError($"Points for [{typeof(T).Name}] could not be parsed and were skipped: {e.Message} "
                     + new AnimationLogContext(p, source).Describe());
-                return;
+                return null;
             }
-
-            PointCount = (int)native.Count;
-            HasBaseProvider = native.HasBaseProvider;
-            lastPointTime = ResolveTime(LastPointRawTime(data));
         }
 
         public int PointCount { get; }
@@ -115,18 +149,28 @@ namespace Beatmap.Animations
             }
         }
 
-        // TODO(tracks-rs): batch these. Each object with its own animation samples every property separately, one
-        // native call each per frame. Gather a frame's (definition, time) samples and evaluate them in one call.
+        // Queue this frame's sample at `time` in the engine's path batch (TracksEngine.FlushPaths), so every object's
+        // own points are evaluated in one native call. Interpolate at the same time then reads it.
+        internal void RequestFrame(float time)
+        {
+            if (PointCount == 0)
+                return;
+
+            batchTime = time;
+            batchSlot = parsed.Request(ToPointTime(time));
+            batchId = TracksEngine.NextPathBatchId;
+        }
+
         public T Interpolate(float time)
         {
             if (PointCount == 0)
                 return default;
 
-            // Base values are written and smoothed once per frame, before the first read.
-            if (HasBaseProvider)
-                BaseProviderManager.Tick();
+            var pointTime = ToPointTime(time);
+            if (batchSlot >= 0 && batchTime == time && parsed.TryReadBatch(batchId, batchSlot, pointTime, out var batched))
+                return PointValueType<T>.FromTracks(batched);
 
-            return PointValueType<T>.FromTracks(native.Interpolate(ToPointTime(time), BaseProviderManager.Context));
+            return PointValueType<T>.FromTracks(parsed.Interpolate(pointTime));
         }
 
         public int CompareTo(PointDefinition<T> other) => StartTime.CompareTo(other.StartTime);
@@ -192,6 +236,71 @@ namespace Beatmap.Animations
                 return row.Count > 0 && row[row.Count - 1] is JSONNumber ? last : 0f;
 
             return numbers == PointValueType<T>.Dimension + 1 ? last : 0f;
+        }
+    }
+
+    // Parsed points, shared by every PointDefinition made from the same JSON. Without base values, every time at
+    // or past the last point gives the last point's value, so it is evaluated once.
+    internal sealed class ParsedPoints
+    {
+        private static readonly Unity.Profiling.ProfilerMarker interpolateMarker = new("PointDefinition.Interpolate");
+
+        internal readonly TracksValueType Type;
+        internal readonly int Count;
+        internal readonly bool HasBaseProvider;
+        internal readonly float LastRawTime;
+        private readonly BasePointDefinition native;
+
+        private bool hasLastValue;
+        private float lastFrom = float.PositiveInfinity;
+        private TracksValue lastValue;
+
+        internal ParsedPoints(BasePointDefinition native, TracksValueType type, float lastRawTime)
+        {
+            this.native = native;
+            Type = type;
+            Count = (int)native.Count;
+            HasBaseProvider = native.HasBaseProvider;
+            LastRawTime = lastRawTime;
+        }
+
+        // Queue a sample in the engine's path batch. Returns its slot, or -1 when the value is already known.
+        internal int Request(float pointTime) =>
+            hasLastValue && pointTime >= lastFrom ? -1 : TracksEngine.RequestPoints(native, pointTime);
+
+        internal bool TryReadBatch(int batchId, int slot, float pointTime, out TracksValue value)
+        {
+            if (!TracksEngine.TryReadPoints(batchId, slot, out value, out var isLast))
+                return false;
+
+            Remember(pointTime, value, isLast);
+            return true;
+        }
+
+        internal TracksValue Interpolate(float pointTime)
+        {
+            if (hasLastValue && pointTime >= lastFrom)
+                return lastValue;
+
+            // Base values are written and smoothed once per frame, before the first read.
+            if (HasBaseProvider)
+                BaseProviderManager.Tick();
+
+            using var _ = interpolateMarker.Auto();
+            var value = native.Interpolate(pointTime, BaseProviderManager.Context, out var isLast);
+            Remember(pointTime, value, isLast);
+            return value;
+        }
+
+        private void Remember(float pointTime, TracksValue value, bool isLast)
+        {
+            // A single point is the same at every time.
+            if (HasBaseProvider || (!isLast && Count != 1))
+                return;
+
+            hasLastValue = true;
+            lastValue = value;
+            lastFrom = Count == 1 ? float.NegativeInfinity : Math.Min(lastFrom, pointTime);
         }
     }
 

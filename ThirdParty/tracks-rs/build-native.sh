@@ -24,7 +24,7 @@ UNITY_PLUGINS="$UNITY_ROOT/Runtime/Plugins"
 
 # Keep in step with `rev` in Cargo.toml.
 TRACKS_RS_REPO="https://github.com/bsq-ports/tracks-rs.git"
-TRACKS_RS_REV="df5ed89005d59b3a6b9a26ac244e9d737a52ab96"
+TRACKS_RS_REV="905db11ec697a7dffd8f743493585cec5e6789a8"
 
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 

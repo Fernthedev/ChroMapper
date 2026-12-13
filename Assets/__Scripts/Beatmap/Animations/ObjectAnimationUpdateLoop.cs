@@ -1,3 +1,4 @@
+using Unity.Profiling;
 using UnityEngine;
 
 namespace Beatmap.Animations
@@ -16,6 +17,8 @@ namespace Beatmap.Animations
         private readonly AnimationUpdateRegistry<ObjectAnimator> pathTargets = new(
             static target => target.AnimationPathUpdateIndex,
             static (target, index) => target.AnimationPathUpdateIndex = index);
+        private static readonly ProfilerMarker updateMarker = new("ObjectAnimation.Update");
+        private static readonly ProfilerMarker lateUpdateMarker = new("ObjectAnimation.LateUpdate");
         private AudioTimeSyncController clock;
         private bool callbacksSubscribed;
 
@@ -74,6 +77,7 @@ namespace Beatmap.Animations
 
         private void Update()
         {
+            using var _ = updateMarker.Auto();
             BatchPaths();
             pathTargets.Run(static target => target.UpdateAnimation());
         }
@@ -88,6 +92,7 @@ namespace Beatmap.Animations
 
         private void LateUpdate()
         {
+            using var _ = lateUpdateMarker.Auto();
             targets.Run(static target => target.ApplyAnimationFrame());
             seekTargets.Compact();
         }

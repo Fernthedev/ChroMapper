@@ -23,6 +23,8 @@ namespace Beatmap.Animations
             // The track whose path this samples. Null for the object's own animation.
             internal EngineTrack Track;
             internal PropertyNames Name;
+            // The object's own points, parsed on first use and kept while the object's animation is unchanged.
+            internal ParsedPoints Parsed;
         }
 
         internal sealed class TrackPreparation

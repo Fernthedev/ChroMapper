@@ -1,3 +1,4 @@
+using Unity.Profiling;
 using UnityEngine;
 
 namespace Beatmap.Animations
@@ -10,8 +11,13 @@ namespace Beatmap.Animations
             static target => target.AnimationUpdateIndex,
             static (target, index) => target.AnimationUpdateIndex = index);
 
+        private static readonly ProfilerMarker updateMarker = new("TrackAnimation.Update");
+
         private void Update()
         {
+            using var _ = updateMarker.Auto();
+            Targets.Run(static target => target.PrefetchFrameSamples());
+            TracksEngine.FlushSamples();
             Targets.Run(static target => target.UpdateAnimation());
         }
     }

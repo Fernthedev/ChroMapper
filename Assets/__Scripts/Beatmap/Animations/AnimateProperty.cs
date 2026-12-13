@@ -137,13 +137,34 @@ namespace Beatmap.Animations
 
         public override bool IsEmpty() => !Track.HasValueEvents(Name);
 
-        public override bool TryGetValueAt(float time, out T value) =>
-            TracksEngine.TryGetValue(Track, Name, time, out value);
+        // The last sample, so children that sample the same time in a row share one evaluation.
+        private float memoTime = float.NaN;
+        private int memoVersion = -1;
+        private int memoFrame = -1;
+        private bool memoHasValue;
+        private T memoValue;
+
+        public override bool TryGetValueAt(float time, out T value)
+        {
+            var frame = Time.frameCount;
+            if (memoTime == time && memoVersion == TracksEngine.Version && memoFrame == frame)
+            {
+                value = memoValue;
+                return memoHasValue;
+            }
+
+            memoHasValue = TracksEngine.TryGetValue(Track, Name, time, out value);
+            memoValue = value;
+            memoTime = time;
+            memoFrame = frame;
+            memoVersion = TracksEngine.Version;
+            return memoHasValue;
+        }
 
         // TODO(tracks-rs): sample one event at another time. The timeline picks the event and its progress from one
         // song time, so a lagged sample uses whichever event is active at the lagged time.
         internal override bool TryGetValueAt(float time, float sampleTime, out T value) =>
-            TracksEngine.TryGetValue(Track, Name, sampleTime, out value);
+            TryGetValueAt(sampleTime, out value);
 
         // A completed world-position animation stays in the parent's frame at its final write. Sampling the previous
         // representable beat keeps a parent cut at that endpoint after the write.
@@ -189,13 +210,8 @@ namespace Beatmap.Animations
             return true;
         }
 
-        private static int GetCurrent(List<TracksEngine.ValueSpan> spans, float songTime)
-        {
-            var current = 0;
-            for (var i = 0; i < spans.Count && spans[i].Start <= songTime; i++)
-                current = i;
-            return current;
-        }
+        private static int GetCurrent(List<TracksEngine.ValueSpan> spans, float songTime) =>
+            Math.Max(0, TracksEngine.FindActiveSpan(spans, songTime));
 
         // Native SetPropertyValue skips an identical value, so a run of identical instant writes keeps the first.
         private static float GetInstantWriteTime(List<TracksEngine.ValueSpan> spans, int current)
@@ -242,6 +258,9 @@ namespace Beatmap.Animations
         internal override bool TryGetValueAt(float time, float sampleTime, out T value) =>
             TracksEngine.TryGetPath(Track, Name, time, ToPointTime(sampleTime), out value);
 
+        // Queue a sample at a past or future song-BPM beat for the engine's next FlushSamples.
+        internal void PrefetchSample(float time) => TracksEngine.PrefetchPath(Track, time, ToPointTime(time));
+
         // Queue this frame's sample in the engine's path batch. UpdateProperty then reads it.
         public void RequestFrame(float time, float pathTime)
         {
@@ -273,7 +292,7 @@ namespace Beatmap.Animations
     }
 
     // An object's own `animation` property. It has no events: it always samples its points over the object's lifetime.
-    internal sealed class ObjectPathProperty<T> : AnimateProperty<T>
+    internal sealed class ObjectPathProperty<T> : AnimateProperty<T>, IBatchedPathProperty
         where T : struct
     {
         private readonly PointDefinition<T> points;
@@ -289,6 +308,9 @@ namespace Beatmap.Animations
         public override bool IsEmpty() => points.PointCount == 0;
 
         internal bool ReadsLivePose => points.ReadsLivePose;
+
+        // Join the frame's path batch; TryGetValueAt at `pathTime` then reads the batched sample.
+        public void RequestFrame(float time, float pathTime) => points.RequestFrame(pathTime);
 
         public override bool TryGetValueAt(float time, out T value)
         {
